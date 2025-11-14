@@ -1,0 +1,4032 @@
+---
+title: "Operation Kurukuru 2025"
+author: "Justin Rizzari"
+date: "`r Sys.Date()`"
+output:
+  html_notebook:
+    df_print: default
+    highlight: pygments
+    toc: yes
+    toc_float: true
+    toc_collapsed: true
+    toc_depth: 6
+editor_options:
+  chunk_output_type: inline
+---
+
+# Introduction
+
+This notebook will produce a pre-patrol analysis brief for the Forum Fisheries Agency of the Pacific ahead of the Operation Kurukuru 2025.
+
+# Setup
+
+Set default code chunk options
+
+```{r setup}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+Load packages
+
+```{r load packages}
+library(tidyverse)
+library(bigrquery)
+library(DBI)
+library(fishwatchr)
+library(glue)
+library(lubridate)
+library(here)
+library(sf)
+library(extrafont)
+library(patchwork)
+library(terra)
+library(kableExtra)
+library(gridExtra)
+library(dplyr)
+library(colorspace)
+library(grid)
+library(ggplot2)
+library(tidyr)
+library(dplyr)
+library (gfwr)
+library(stringr)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(countrycode)
+library(stringr)
+library(rlang)
+library(purrr)
+library(patchwork)
+```
+
+Establish connection to BigQuery project
+
+```{r con}
+con <- DBI::dbConnect(drv = bigrquery::bigquery(), 
+                      project = "world-fishing-827", 
+                      use_legacy_sql = FALSE)
+```
+
+Set some commonly used parameters for mapping
+
+```{r defining map parameters}
+# define bounding box/area of interest
+bbox <- data.frame(x_min = 125,
+                   x_max = -145, 
+                   y_min = -28,
+                   y_max = 20)
+
+# what longitude do we want to center maps on
+best_center <- 170
+
+# what projection should be used for mapping
+# if you're having trouble with the dateline I recommend using this projection
+best_proj <- str_c("+proj=eqearth +lon_0=", best_center, " +wktext", sep = "")
+
+# resolution for fishing effort data
+# 10 for 10th of a degree (0.1)
+# 100 for 100th of a degree (0.01)
+res <- 10
+```
+
+Subset the `eez_sf` shapefile to only include the EEZs of the participating countries. We'll use this for plotting.
+Check with FFA as to which countries are participating, and update the list below accordingly.
+Website to find codes: https://www.marineregions.org/eezsearch.php
+
+Note that if Kiribati is included it has 3 distinct EEZs. You have to amend the bounding box above if Kiribati is included to -145.
+Kiribati is included in this operation. 
+Member countries for OPKK25 are all of them
+
+EEZ Codes
+8446 = Cook Islands, 8325 = Fiji, 8316 = FSM 
+8488 = Kiribati (Gilbert), 8441 = Kiribati (Line), 8450 = Kiribati (Phoenix) 
+8317 = Nauru, 8447 = Niue, 8315 = Palau, 8324 = PNG, 8318 = RMI
+8445 = Samoa, 8314 = Solomon Islands, 8449 = Tokelau
+8448 = Tonga, 8326 = Tuvalu, 8313 = Vanuatu 
+
+```{r eezs to include}
+eez_codes <- c("8325","8316","8488","8441","8450","8315","8324",
+               "8317", "8318", "8314", "8326", "8313", "8446",
+               "8445", "8448", "8447", "8449")
+
+eez_ffa <- eez_sf %>% 
+  filter(MRGID_EEZ1 %in% eez_codes | 
+           MRGID_EEZ2 %in% eez_codes) %>% 
+  fishwatchr::recenter_sf(center = best_center, proj = best_proj)
+```
+
+Load a shapefile of the high seas pockets.
+
+```{r loading shapefile of HSPs}
+hsp_sf <- st_read(here::here('data', 'shapefiles', 'hsp', 'hsp_gfw_labels.shp')) %>% 
+  fishwatchr::recenter_sf(center = best_center, proj = best_proj)
+```
+
+Past reports to FFA have included fishing activity aggregated to a grid format. To be consistent with past reports, and as FFA haven't requested any changes, we'll use a grid format for mapping again. Here we'll create a grid based on the bounding box.
+
+Set the resolution for plotting
+```{r}
+aoi_sf <- st_bbox(c(xmin = (-180 - (180-bbox[1,"x_min"])),
+                  xmax = bbox[1,"x_max"],
+                  ymin = bbox[1,"y_min"],
+                  ymax = bbox[1,"y_max"])) %>% 
+  st_as_sfc(crs = 4326)
+
+grid_sf <- st_make_grid(x = aoi_sf, cellsize = c(0.5,0.5)) %>% # set resolution to 0.5 degrees (or other)
+  st_as_sf()
+
+st_crs(grid_sf) <- 4326
+
+grid_sf <- grid_sf %>% 
+  bind_cols(st_centroid(grid_sf) %>% st_coordinates()) %>% 
+    mutate(ID = row.names(grid_sf),
+           X_true = if_else(X < -180, 180 - (180 + X), X),
+           area_km2 = ((1*111)*(cos(Y * (pi/180))*(1*111))))
+```
+
+# Vessel activity
+The query below will pull data for both historical and contemporary analysis.
+Make sure to check the dates in the query!
+
+```{r}
+q_fishing <- readr::read_file(here::here("queries", "op_kk_25", "q_fishing_hours.sql"))
+```
+
+```{r}
+f_eff <- fishwatchr::gfw_query(query = q_fishing,
+                               run_query = TRUE,
+                               con = con)$data
+```
+Save local version of data
+
+```{r}
+# f_eff %>% write_rds(here::here("data", "op_kk_25", "fishing_hours.rds"))
+# f_eff <-   read_rds(here::here("data", "op_kk_25", "fishing_hours.rds"))
+```
+
+Summary of number of vessels for reporting
+Make sure to specify date range of interest
+
+Historical patrol period, October 20-31, 2022-2024
+```{r}
+f_eff %>%
+  filter(date >= as.Date("2022-10-20") & date <= as.Date("2024-10-31"),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31,
+         lubridate::year(date) %in% c(2022, 2023, 2024),
+         fishing_hours > 0) %>%
+  summarise(n_vessels = n_distinct(ssvid, na.rm = TRUE))
+```
+
+Pre patrol period, August 8 to September 8, 2025
+```{r}
+f_eff %>%
+  filter(date >= as.Date("2025-08-8") & date <= as.Date("2025-09-8"),
+         fishing_hours > 0) %>%
+  summarise(n_vessels = n_distinct(ssvid, na.rm = TRUE))
+```
+
+### Barplots
+#### Main plots
+October 20-31, 2022-2024
+```{r}
+# Filter and summarize fishing effort for August 4–15 (2022–2024)
+eez_summary <- f_eff %>%
+  filter(date >= as.Date("2022-10-20") & date <= as.Date("2024-10-31"),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31,
+         lubridate::year(date) %in% c(2022, 2023, 2024),
+         eez %in% eez_codes,
+         fishing_hours > 0) %>%
+  mutate(year = lubridate::year(date)) %>%
+  group_by(eez, ssvid, year) %>%
+  summarise(fishing_days = n_distinct(date)) %>%
+  group_by(eez, year) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE),
+            fishing_vessels = n_distinct(ssvid)) %>%
+  merge(eez_ffa %>%
+          st_drop_geometry() %>%
+          dplyr::select(eez = MRGID_EEZ1, name = TERRITORY1) %>%
+          distinct(),
+        by = 'eez',
+        all.x = TRUE) %>%
+  mutate(name = name %>%
+           str_replace_all("Gilbert Islands", "Kiribati (Gilbert Isl.)") %>%
+           str_replace_all("Line Group", "Kiribati (Line Group)") %>%
+           str_replace_all("Phoenix Group", "Kiribati (Phoenix Group)")) %>%
+  arrange(name)
+
+hsp_summary <- f_eff %>%
+  filter(date >= as.Date("2022-10-20") & date <= as.Date("2024-10-31"),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31,
+         lubridate::year(date) %in% c(2022, 2023, 2024),
+         is.na(eez)) %>%
+  mutate(year = lubridate::year(date),
+         hsp = case_when(
+           between(lon_bin, 135, 152) & between(lat_bin, 0.8, 5.5) ~ 'High seas pocket 1',
+           between(lon_bin, 156.5, 175.5) & between(lat_bin, -12.0, 4.0) ~ 'High seas pocket 2',
+           between(lon_bin, -161.0, -154.6) & between(lat_bin, -16.3, -11.0) ~ 'High seas pocket 3',
+           between(lon_bin, 171.2, 174.6) & between(lat_bin, -18.75, -12.1) ~ 'High seas pocket 4',
+           .default = as.character(NA)
+         )) %>%
+  filter(!is.na(hsp)) %>%
+  group_by(hsp, ssvid, year) %>%
+  summarise(fishing_days = n_distinct(date)) %>%
+  group_by(hsp, year) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE),
+            fishing_vessels = n_distinct(ssvid)) %>%
+  arrange(desc(hsp))
+
+# Combine EEZ and HSP summaries
+eez_hsp_summary <- bind_rows(
+  eez_summary %>%
+    dplyr::select(name, year, fishing_days, fishing_vessels) %>%
+    mutate(cat = 'EEZ'),
+  hsp_summary %>%
+    dplyr::select(name = hsp, year, fishing_days, fishing_vessels) %>%
+    mutate(cat = 'HSP')
+) %>%
+  mutate(name = name %>% factor(levels = c(unique(eez_summary$name), unique(hsp_summary$hsp))))
+
+# Subtitle label
+date_label <- "October 20-31, 2022–2024"
+
+# Plot: Fishing Days
+p_1 <- eez_hsp_summary %>%
+  ggplot() +
+  geom_col(aes(x = name, y = fishing_days, fill = factor(year)), position = 'dodge', width = 0.5) +
+  scale_fill_manual(values = gfw_palette('blue')[c(4, 3, 1)],
+                    name = 'Year',
+                    guide = guide_legend(reverse = TRUE)) +
+  labs(x = 'EEZ', y = 'Fishing days',
+       title = 'Fishing days per Exclusive Economic Zone (EEZ)\nand high seas pockets',
+       subtitle = date_label) +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  theme_gfw() +
+  theme(plot.title = element_text(size = 12),
+        plot.subtitle = element_text(size = 10),
+        axis.title = element_text(size = 12),
+        axis.text = element_text(size = 8),
+        legend.text = element_text(size = 10),
+        legend.title = element_text(size = 12))
+
+# Plot: Fishing Vessels
+p_2 <- eez_hsp_summary %>%
+  ggplot() +
+  geom_col(aes(x = name, y = fishing_vessels, fill = factor(year)), position = 'dodge', width = 0.5) +
+  scale_fill_manual(values = gfw_palette('blue')[c(4, 3, 1)],
+                    name = 'Year',
+                    guide = guide_legend(reverse = TRUE)) +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  labs(x = 'EEZ', y = 'Fishing vessels',
+       title = 'Active fishing vessels per Exclusive Economic Zone (EEZ)\nand high seas pockets',
+       subtitle = date_label) +
+  theme_gfw() +
+  theme(plot.title = element_text(size = 12),
+        plot.subtitle = element_text(size = 10),
+        axis.title = element_text(size = 12),
+        axis.text = element_text(size = 8),
+        legend.text = element_text(size = 10),
+        legend.title = element_text(size = 12))
+
+# Show the plots
+p_1
+p_2
+```
+
+Alternatively, combine the two into a single plot
+
+```{r}
+(p_1 + theme(axis.title.x = element_blank(),
+            axis.text.x = element_blank(),
+            plot.title = element_blank(),
+            plot.subtitle = element_blank())) / 
+  (p_2 + theme(plot.title = element_blank(),
+            plot.subtitle = element_blank())) +
+  plot_layout(guides = "collect") +
+  plot_annotation(title = "Apparent fishing activity per Exclusive Economic Zone (EEZ)\nand high seas pockets", 
+                  subtitle = date_label,
+                  theme = theme_gfw() + theme(plot.title = element_text(size = 12), plot.subtitle = element_text(size = 10)))
+
+# ggsave(plot = last_plot(),
+#   filename = here::here ('outputs', 'figures', 'op_kk_25', 'fishing_combo_pereezhsp_patrolperiod.png'))
+```
+
+August 8 - September 8, 2025
+```{r}
+# EEZ summary for August 8 – September 8, 2025
+eez_summary <- f_eff %>%
+  filter(date >= as.Date("2025-08-8") & date <= as.Date("2025-09-8"),
+         eez %in% eez_codes,
+         fishing_hours > 0) %>%
+  mutate(year = lubridate::year(date)) %>%
+  group_by(eez, ssvid, year) %>%
+  summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+  group_by(eez, year) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE),
+            fishing_vessels = n_distinct(ssvid), .groups = "drop") %>%
+  merge(eez_ffa %>%
+          st_drop_geometry() %>%
+          dplyr::select(eez = MRGID_EEZ1, name = TERRITORY1) %>%
+          distinct(),
+        by = 'eez',
+        all.x = TRUE) %>%
+  mutate(name = name %>%
+           str_replace_all("Gilbert Islands", "Kiribati (Gilbert Isl.)") %>%
+           str_replace_all("Line Group", "Kiribati (Line Group)") %>%
+           str_replace_all("Phoenix Group", "Kiribati (Phoenix Group)")) %>%
+  arrange(name)
+
+# HSP summary for August 8 – September 8, 2025
+hsp_summary <- f_eff %>%
+  filter(date >= as.Date("2025-08-8") & date <= as.Date("2025-09-8"),
+         is.na(eez),
+         fishing_hours > 0) %>%
+  mutate(year = lubridate::year(date),
+         hsp = case_when(
+           between(lon_bin, 135, 152) & between(lat_bin, 0.8, 5.5) ~ 'High seas pocket 1',
+           between(lon_bin, 156.5, 175.5) & between(lat_bin, -12.0, 4.0) ~ 'High seas pocket 2',
+           between(lon_bin, -161.0, -154.6) & between(lat_bin, -16.3, -11.0) ~ 'High seas pocket 3',
+           between(lon_bin, 171.2, 174.6) & between(lat_bin, -18.75, -12.1) ~ 'High seas pocket 4',
+           .default = as.character(NA)
+         )) %>%
+  filter(!is.na(hsp)) %>%
+  group_by(hsp, ssvid, year) %>%
+  summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+  group_by(hsp, year) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE),
+            fishing_vessels = n_distinct(ssvid), .groups = "drop") %>%
+  arrange(desc(hsp))
+
+# Combine EEZ and HSP summaries
+eez_hsp_summary <- bind_rows(
+  eez_summary %>%
+    dplyr::select(name, year, fishing_days, fishing_vessels) %>%
+    mutate(cat = 'EEZ'),
+  hsp_summary %>%
+    dplyr::select(name = hsp, year, fishing_days, fishing_vessels) %>%
+    mutate(cat = 'HSP')
+) %>%
+  mutate(name = name %>% factor(levels = c(unique(eez_summary$name), unique(hsp_summary$hsp))))
+
+# Subtitle label
+date_label <- "August 8–September 8, 2025"
+
+# Plot: Fishing Days
+p_1 <- eez_hsp_summary %>%
+  ggplot() +
+  geom_col(aes(x = name, y = fishing_days, fill = factor(year)), position = 'dodge', width = 0.5) +
+  scale_fill_manual(values = gfw_palette('blue')[c(1)],
+                    name = 'Year',
+                    guide = guide_legend(reverse = TRUE)) +
+  labs(x = 'EEZ', y = 'Fishing days',
+       title = 'Fishing days per Exclusive Economic Zone (EEZ)\nand high seas pockets',
+       subtitle = date_label) +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  theme_gfw() +
+  theme(plot.title = element_text(size = 12),
+        plot.subtitle = element_text(size = 10),
+        axis.title = element_text(size = 12),
+        axis.text = element_text(size = 8),
+        legend.text = element_text(size = 10),
+        legend.title = element_text(size = 12))
+
+# Plot: Fishing Vessels
+p_2 <- eez_hsp_summary %>%
+  ggplot() +
+  geom_col(aes(x = name, y = fishing_vessels, fill = factor(year)), position = 'dodge', width = 0.5) +
+  scale_fill_manual(values = gfw_palette('blue')[c(1)],
+                    name = 'Year',
+                    guide = guide_legend(reverse = TRUE)) +
+  labs(x = 'EEZ', y = 'Fishing vessels',
+       title = 'Active fishing vessels per Exclusive Economic Zone (EEZ)\nand high seas pockets',
+       subtitle = date_label) +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  theme_gfw() +
+  theme(plot.title = element_text(size = 12),
+        plot.subtitle = element_text(size = 10),
+        axis.title = element_text(size = 12),
+        axis.text = element_text(size = 8),
+        legend.text = element_text(size = 10),
+        legend.title = element_text(size = 12))
+
+# Show the plots
+p_1
+p_2
+```
+
+Alternatively, combine the two into a single plot
+
+```{r}
+(p_1 + theme(axis.title.x = element_blank(),
+            axis.text.x = element_blank(),
+            plot.title = element_blank(),
+            plot.subtitle = element_blank())) / 
+  (p_2 + theme(plot.title = element_blank(),
+            plot.subtitle = element_blank())) +
+  plot_layout(guides = "collect") +
+  plot_annotation(title = "Apparent fishing activity per Exclusive Economic Zone (EEZ)\nand high seas pockets", 
+                  subtitle = date_label,
+                  theme = theme_gfw() + theme(plot.title = element_text(size = 12), plot.subtitle = element_text(size = 10)))
+
+# ggsave(plot = last_plot(),
+#   filename = here::here ('outputs', 'figures', 'op_kk_25', 'fishing_combo_pereezhsp_prepatrol.png'))
+```
+
+#### Extra barplot code 
+Just for investigating different trends
+Compare September and full month of October
+This is for full month leading up to full month of patrol
+```{r}
+# === DATE LABELS ===
+date_label_sep <- "September 1–30, 2022–2024"
+date_label_oct <- "October 1–31, 2022–2024"
+
+# === FUNCTION TO BUILD EEZ AND HSP SUMMARIES ===
+build_month_summary <- function(month_num, eez_codes) {
+  eez_summary <- f_eff %>%
+    filter(lubridate::year(date) %in% c(2022, 2023, 2024),
+           lubridate::month(date) == month_num,
+           eez %in% eez_codes,
+           fishing_hours > 0) %>%
+    mutate(year = lubridate::year(date)) %>%
+    group_by(eez, ssvid, year) %>%
+    summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+    group_by(eez, year) %>%
+    summarise(fishing_days = sum(fishing_days), fishing_vessels = n_distinct(ssvid), .groups = "drop") %>%
+    merge(eez_ffa %>%
+            st_drop_geometry() %>%
+            select(eez = MRGID_EEZ1, name = TERRITORY1) %>%
+            distinct(),
+          by = "eez", all.x = TRUE) %>%
+    mutate(name = name %>%
+             str_replace_all("Gilbert Islands", "Kiribati (Gilbert Isl.)") %>%
+             str_replace_all("Line Group", "Kiribati (Line Group)") %>%
+             str_replace_all("Phoenix Group", "Kiribati (Phoenix Group)")) %>%
+    arrange(name)
+  
+  hsp_summary <- f_eff %>%
+    filter(lubridate::year(date) %in% c(2022, 2023, 2024),
+           lubridate::month(date) == month_num,
+           is.na(eez),
+           fishing_hours > 0) %>%
+    mutate(year = lubridate::year(date),
+           hsp = case_when(
+             between(lon_bin, 135, 152) & between(lat_bin, 0.8, 5.5) ~ "High seas pocket 1",
+             between(lon_bin, 156.5, 175.5) & between(lat_bin, -12.0, 4.0) ~ "High seas pocket 2",
+             between(lon_bin, -161.0, -154.6) & between(lat_bin, -16.3, -11.0) ~ "High seas pocket 3",
+             between(lon_bin, 171.2, 174.6) & between(lat_bin, -18.75, -12.1) ~ "High seas pocket 4",
+             .default = as.character(NA)
+           )) %>%
+    filter(!is.na(hsp)) %>%
+    group_by(hsp, ssvid, year) %>%
+    summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+    group_by(hsp, year) %>%
+    summarise(fishing_days = sum(fishing_days), fishing_vessels = n_distinct(ssvid), .groups = "drop") %>%
+    arrange(desc(hsp))
+  
+  bind_rows(
+    eez_summary %>% select(name, year, fishing_days) %>% mutate(cat = "EEZ"),
+    hsp_summary %>% select(name = hsp, year, fishing_days) %>% mutate(cat = "HSP")
+  ) %>%
+    mutate(name = factor(name, levels = unique(c(eez_summary$name, hsp_summary$hsp))))
+}
+
+# === BUILD SUMMARIES FOR SEPTEMBER AND OCTOBER ===
+eez_hsp_summary_sep <- build_month_summary(9, eez_codes)
+eez_hsp_summary_oct <- build_month_summary(10, eez_codes)
+
+# === SHARED Y-AXIS MAX ===
+max_val <- max(
+  eez_hsp_summary_sep$fishing_days,
+  eez_hsp_summary_oct$fishing_days,
+  na.rm = TRUE
+)
+
+# === PLOT FUNCTION ===
+plot_month <- function(data, date_label) {
+  ggplot(data) +
+    geom_col(aes(x = name, y = fishing_days, fill = factor(year)),
+             position = "dodge", width = 0.5) +
+    scale_fill_manual(values = gfw_palette("blue")[c(4, 3, 1)],
+                      name = "Year", guide = guide_legend(reverse = TRUE)) +
+    scale_y_continuous(limits = c(0, max_val), expand = c(0, 0)) +
+    labs(x = "EEZ", y = "Fishing days",
+         title = "Fishing days per Exclusive Economic Zone (EEZ)\nand high seas pockets",
+         subtitle = date_label) +
+    scale_x_discrete(guide = guide_axis(angle = 45)) +
+    theme_gfw() +
+    theme(plot.title = element_text(size = 12),
+          plot.subtitle = element_text(size = 10),
+          axis.title = element_text(size = 12),
+          axis.text = element_text(size = 8),
+          legend.text = element_text(size = 10),
+          legend.title = element_text(size = 12))
+}
+
+# === GENERATE PLOTS ===
+p_sep <- plot_month(eez_hsp_summary_sep, date_label_sep)
+p_oct <- plot_month(eez_hsp_summary_oct, date_label_oct)
+
+# === SHOW ALL PLOTS ===
+p_sep
+p_oct
+```
+
+```{r, fig.height=8}
+(p_sep +
+   labs(subtitle = date_label_sep, title = NULL) +
+   theme(axis.title.x = element_blank(),
+         axis.text.x = element_blank())) /
+(p_oct +
+   labs(subtitle = date_label_oct, title = NULL)) +  # Only bottom plot keeps x-axis
+
+  plot_layout(guides = "collect") +
+  plot_annotation(
+    title = "Apparent fishing activity per Exclusive Economic Zone (EEZ) and high seas pockets",
+    theme = theme_gfw() +
+            theme(plot.title = element_text(size = 12),
+                  plot.subtitle = element_blank())
+  )
+```
+
+Fishing vessels
+```{r}
+# ==== Set date labels ====
+date_label_sep <- "September 1–30, 2022–2024"
+date_label_oct <- "October 1–31, 2022–2024"
+
+# ==== Helper function to build monthly summaries ====
+build_month_summaries <- function(month_num, eez_codes) {
+  # EEZ summary
+  eez_summary <- f_eff %>%
+    filter(year(date) %in% c(2022, 2023, 2024),
+           month(date) == month_num,
+           eez %in% eez_codes,
+           fishing_hours > 0) %>%
+    mutate(year = year(date)) %>%
+    group_by(eez, ssvid, year) %>%
+    summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+    group_by(eez, year) %>%
+    summarise(fishing_days = sum(fishing_days),
+              fishing_vessels = n_distinct(ssvid),
+              .groups = "drop") %>%
+    merge(eez_ffa %>%
+            st_drop_geometry() %>%
+            select(eez = MRGID_EEZ1, name = TERRITORY1) %>%
+            distinct(),
+          by = "eez", all.x = TRUE) %>%
+    mutate(name = name %>%
+             str_replace_all("Gilbert Islands", "Kiribati (Gilbert Isl.)") %>%
+             str_replace_all("Line Group", "Kiribati (Line Group)") %>%
+             str_replace_all("Phoenix Group", "Kiribati (Phoenix Group)")) %>%
+    arrange(name)
+
+  # HSP summary
+  hsp_summary <- f_eff %>%
+    filter(year(date) %in% c(2022, 2023, 2024),
+           month(date) == month_num,
+           is.na(eez),
+           fishing_hours > 0) %>%
+    mutate(year = year(date),
+           hsp = case_when(
+             between(lon_bin, 135, 152) & between(lat_bin, 0.8, 5.5) ~ "High seas pocket 1",
+             between(lon_bin, 156.5, 175.5) & between(lat_bin, -12.0, 4.0) ~ "High seas pocket 2",
+             between(lon_bin, -161.0, -154.6) & between(lat_bin, -16.3, -11.0) ~ "High seas pocket 3",
+             between(lon_bin, 171.2, 174.6) & between(lat_bin, -18.75, -12.1) ~ "High seas pocket 4",
+             .default = as.character(NA)
+           )) %>%
+    filter(!is.na(hsp)) %>%
+    group_by(hsp, ssvid, year) %>%
+    summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+    group_by(hsp, year) %>%
+    summarise(fishing_days = sum(fishing_days),
+              fishing_vessels = n_distinct(ssvid),
+              .groups = "drop") %>%
+    arrange(hsp)
+
+  list(eez_summary = eez_summary, hsp_summary = hsp_summary)
+}
+
+# ==== Generate summaries for September and October ====
+sep_data <- build_month_summaries(9, eez_codes)
+oct_data <- build_month_summaries(10, eez_codes)
+
+# Extract components
+eez_summary_sep <- sep_data$eez_summary
+hsp_summary_sep <- sep_data$hsp_summary
+
+eez_summary_oct <- oct_data$eez_summary
+hsp_summary_oct <- oct_data$hsp_summary
+
+# ==== Combine EEZ + HSP fishing vessel summaries ====
+eez_hsp_summary_vess_sep <- bind_rows(
+  eez_summary_sep %>% select(name, year, fishing_vessels) %>% mutate(cat = "EEZ"),
+  hsp_summary_sep %>% select(name = hsp, year, fishing_vessels) %>% mutate(cat = "HSP")
+) %>%
+  mutate(name = factor(name, levels = unique(c(eez_summary_sep$name, hsp_summary_sep$hsp))))
+
+eez_hsp_summary_vess_oct <- bind_rows(
+  eez_summary_oct %>% select(name, year, fishing_vessels) %>% mutate(cat = "EEZ"),
+  hsp_summary_oct %>% select(name = hsp, year, fishing_vessels) %>% mutate(cat = "HSP")
+) %>%
+  mutate(name = factor(name, levels = unique(c(eez_summary_oct$name, hsp_summary_oct$hsp))))
+
+# ==== Calculate shared y-axis scale ====
+max_val_vess <- max(
+  eez_hsp_summary_vess_sep$fishing_vessels,
+  eez_hsp_summary_vess_oct$fishing_vessels,
+  na.rm = TRUE
+)
+
+# ==== Define plot function ====
+plot_vessels_month <- function(data, label) {
+  ggplot(data) +
+    geom_col(aes(x = name, y = fishing_vessels, fill = factor(year)),
+             position = "dodge", width = 0.5) +
+    scale_fill_manual(values = gfw_palette("blue")[c(4, 3, 1)],
+                      name = "Year", guide = guide_legend(reverse = TRUE)) +
+    scale_y_continuous(limits = c(0, max_val_vess), expand = c(0, 0)) +
+    labs(x = "EEZ", y = "Fishing vessels",
+         title = "Active fishing vessels per Exclusive Economic Zone (EEZ)\nand high seas pockets",
+         subtitle = label) +
+    scale_x_discrete(guide = guide_axis(angle = 45)) +
+    theme_gfw() +
+    theme(plot.title    = element_text(size = 12),
+          plot.subtitle = element_text(size = 10),
+          axis.title    = element_text(size = 12),
+          axis.text     = element_text(size = 8),
+          legend.text   = element_text(size = 10),
+          legend.title  = element_text(size = 12))
+}
+
+# ==== Create plots ====
+p_vess_sep <- plot_vessels_month(eez_hsp_summary_vess_sep, date_label_sep)
+p_vess_oct <- plot_vessels_month(eez_hsp_summary_vess_oct, date_label_oct)
+
+# ==== Show both plots ====
+p_vess_sep
+p_vess_oct
+```
+
+```{r, fig.height=8}
+(p_vess_sep +
+   labs(subtitle = date_label_sep, title = NULL) +
+   theme(axis.title.x = element_blank(),
+         axis.text.x = element_blank())) /
+(p_vess_oct +
+   labs(subtitle = date_label_oct, title = NULL)) +  # Only bottom plot keeps x-axis
+
+  plot_layout(guides = "collect") +
+  plot_annotation(
+    title = "Active fishing vessels per Exclusive Economic Zone (EEZ) and high seas pockets",
+    theme = theme_gfw() +
+            theme(plot.title = element_text(size = 12),
+                  plot.subtitle = element_blank())
+  )
+```
+
+Summarize fishing days and number of vessels by gear type
+```{r}
+# ==== Updated date label ====
+date_label <- "October 20–31, 2022–2024"
+
+# ==== Summarize and plot fishing effort by gear type ====
+p_gear <- f_eff %>%
+  filter(date >= as.Date("2022-10-20") & date <= as.Date("2024-10-31"),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31,
+         lubridate::year(date) %in% c(2022, 2023, 2024),
+         fishing_hours > 0,
+         !is.na(best_vessel_class)) %>%
+  mutate(year = lubridate::year(date)) %>%
+  group_by(best_vessel_class, ssvid, year) %>%
+  summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+  group_by(best_vessel_class, year) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE),
+            fishing_vessels = n_distinct(ssvid), .groups = "drop") %>%
+  filter(best_vessel_class %in% c("drifting_longlines", "pole_and_line", "squid_jigger", "tuna_purse_seines")) %>%
+  mutate(best_vessel_class = recode(best_vessel_class,
+                                    "drifting_longlines" = "Drifting longlines",
+                                    "pole_and_line" = "Pole and line",
+                                    "squid_jigger" = "Squid jigger",
+                                    "tuna_purse_seines" = "Tuna purse seines")) %>%
+  arrange(best_vessel_class) %>%
+  pivot_longer(cols = c(fishing_days, fishing_vessels), 
+               names_to = "metric", values_to = "value") %>%
+  ggplot(aes(x = best_vessel_class, y = value, fill = metric)) +
+
+  # Bars for fishing days
+  geom_col(data = ~subset(.x, metric == "fishing_days"),
+           aes(x = best_vessel_class, y = value, fill = metric)) +
+
+  # Y-axis and color scale
+  scale_y_continuous(
+    name = "Fishing Days"
+    # Uncomment for dual axis: sec.axis = sec_axis(~ ., name = "Number of Vessels")
+  ) +
+  scale_fill_manual(values = gfw_palette("secondary"),
+                    labels = c("Fishing Days", "Number of Vessels"),
+                    name = NULL) +
+
+  # Labels and theme
+  labs(x = "Fishing Gear Type",
+       title = "Fishing Days by Gear Type",
+       subtitle = date_label) +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  theme_gfw() +
+  theme(plot.title = element_text(size = 12),
+        plot.subtitle = element_text(size = 10),
+        axis.title = element_text(size = 12),
+        axis.text = element_text(size = 8),
+        legend.position = "none")
+
+# ==== Show plot ====
+p_gear
+```
+
+Summarize fishing days by flag state and number of vessels
+```{r}
+# ==== Updated date label ====
+date_label <- "October 20–31, 2022–2024"
+
+# ==== Summarize fishing days by flag state ====
+flag_summary <- f_eff %>% 
+  filter(date >= as.Date("2022-10-20") & date <= as.Date("2024-10-31"),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31,
+         lubridate::year(date) %in% c(2022, 2023, 2024),
+         fishing_hours > 0,
+         !is.na(best_flag)) %>%
+  mutate(year = lubridate::year(date)) %>%
+  group_by(best_flag, ssvid, year) %>% 
+  summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+  group_by(best_flag, year) %>% 
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE),
+            fishing_vessels = n_distinct(ssvid),
+            .groups = "drop") %>% 
+  arrange(best_flag)
+
+# ==== Convert data to long format ====
+flag_summary_long <- flag_summary %>%
+  pivot_longer(cols = c(fishing_days, fishing_vessels), 
+               names_to = "metric", values_to = "value")
+
+# ==== Plot with only fishing_days metric ====
+p_flag <- flag_summary_long %>% 
+  ggplot(aes(x = reorder(best_flag, -value), y = value, fill = metric)) +
+
+  # Bars for fishing_days only
+  geom_col(data = subset(flag_summary_long, metric == "fishing_days"),
+           aes(x = reorder(best_flag, -value), y = value, fill = metric)) +
+
+  # Y-axis and color scale
+  scale_y_continuous(name = "Fishing Days") +
+  scale_fill_manual(values = gfw_palette("secondary"),
+                    labels = c("Fishing Days", "Number of Vessels"),
+                    name = NULL) +
+
+  # Labels and theme
+  labs(x = 'Flag State',
+       title = 'Fishing Days by Flag State',
+       subtitle = date_label) +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  theme_gfw() +
+  theme(plot.title = element_text(size = 12),
+        plot.subtitle = element_text(size = 10),
+        axis.title = element_text(size = 12),
+        axis.text = element_text(size = 8),
+        legend.position = "none")
+
+# ==== Show plot ====
+p_flag
+```
+
+Combine gear and flag state plot
+```{r, fig.height=5, fig.width=15}
+p_flag_gear<-grid.arrange(p_gear, p_flag, ncol = 2)  # Adjust ncol (number of columns) as needed
+
+# ggsave(plot = p_flag_gear,
+#        filename = here::here('outputs', 'figures', 'op_kk_25', 'fishing_days_vessels_gear_flag.png'),
+#        units = 'in',
+#        width = 15 ,
+#        height = 5 ,
+#        bg = 'white')
+```
+
+Potential flag changes
+```{r, fig.height=15}
+# === Define month configs for 2022–2024 ===
+month_list <- list(
+  list(month = 9, label = "September 1–30, 2022–2024", years = c(2022, 2023, 2024)),
+  list(month = 10, label = "October 1–31, 2022–2024", years = c(2022, 2023, 2024))
+)
+
+# === Gather all data for max y-axis value ===
+all_flag_summary <- purrr::map_dfr(month_list, function(m) {
+  f_eff %>% 
+    filter(lubridate::year(date) %in% m$years,
+           lubridate::month(date) == m$month,
+           fishing_hours > 0,
+           !is.na(best_flag)) %>%
+    mutate(year = lubridate::year(date)) %>%
+    group_by(best_flag, ssvid, year) %>% 
+    summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+    group_by(best_flag, year) %>% 
+    summarise(fishing_days = sum(fishing_days), .groups = "drop") %>%
+    mutate(period = m$label)
+}) %>%
+  bind_rows(
+    f_eff %>% 
+      filter(lubridate::year(date) == 2025,
+             lubridate::month(date) == 9,
+             fishing_hours > 0,
+             !is.na(best_flag)) %>%
+      group_by(best_flag, ssvid) %>% 
+      summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+      group_by(best_flag) %>% 
+      summarise(fishing_days = sum(fishing_days), .groups = "drop") %>%
+      mutate(period = "September 1–30, 2025")
+  )
+
+# === Calculate y-axis max ===
+max_val <- max(all_flag_summary$fishing_days, na.rm = TRUE)
+
+# === Generate plots for 2022–2024 ===
+monthly_flag_plots <- lapply(month_list, function(m) {
+  flag_summary <- f_eff %>% 
+    filter(lubridate::year(date) %in% m$years,
+           lubridate::month(date) == m$month,
+           fishing_hours > 0,
+           !is.na(best_flag)) %>%
+    mutate(year = lubridate::year(date)) %>%
+    group_by(best_flag, ssvid, year) %>% 
+    summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+    group_by(best_flag, year) %>% 
+    summarise(fishing_days = sum(fishing_days),
+              fishing_vessels = n_distinct(ssvid),
+              .groups = "drop") %>%
+    pivot_longer(cols = c(fishing_days, fishing_vessels),
+                 names_to = "metric", values_to = "value")
+
+  ggplot(subset(flag_summary, metric == "fishing_days"),
+         aes(x = reorder(best_flag, -value), y = value, fill = metric)) +
+    geom_col() +
+    scale_y_continuous(name = "Fishing Days", limits = c(0, max_val), expand = c(0, 0)) +
+    scale_fill_manual(values = gfw_palette("secondary")) +
+    labs(x = "Flag State", subtitle = m$label, title = NULL) +
+    scale_x_discrete(guide = guide_axis(angle = 45)) +
+    theme_gfw() +
+    theme(
+      plot.subtitle = element_text(size = 10),
+      axis.title.x = element_blank(),
+      axis.text.x = if (m$month == 10) element_text(size = 8) else element_blank(),
+      axis.title = element_text(size = 12),
+      axis.text.y = element_text(size = 8),
+      legend.position = "none"
+    )
+})
+
+# === Plot for September 2025 ===
+flag_summary_2025 <- f_eff %>% 
+  filter(lubridate::year(date) == 2025,
+         lubridate::month(date) == 9,
+         fishing_hours > 0,
+         !is.na(best_flag)) %>%
+  group_by(best_flag, ssvid) %>% 
+  summarise(fishing_days = n_distinct(date), .groups = "drop") %>%
+  group_by(best_flag) %>% 
+  summarise(fishing_days = sum(fishing_days),
+            fishing_vessels = n_distinct(ssvid),
+            .groups = "drop") %>%
+  pivot_longer(cols = c(fishing_days, fishing_vessels), names_to = "metric", values_to = "value")
+
+p_2025 <- ggplot(subset(flag_summary_2025, metric == "fishing_days"),
+                 aes(x = reorder(best_flag, -value), y = value, fill = metric)) +
+  geom_col() +
+  scale_y_continuous(name = "Fishing Days", limits = c(0, max_val), expand = c(0, 0)) +
+  scale_fill_manual(values = gfw_palette("secondary")) +
+  labs(x = "Flag State", subtitle = "September 1–30, 2025", title = NULL) +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  theme_gfw() +
+  theme(
+    plot.subtitle = element_text(size = 10),
+    axis.title.x = element_text(size = 12),
+    axis.text.x = element_text(size = 8),
+    axis.title = element_text(size = 12),
+    axis.text.y = element_text(size = 8),
+    legend.position = "none"
+  )
+
+# === Combine all plots ===
+wrap_plots(monthly_flag_plots[[1]],
+           monthly_flag_plots[[2]],
+           p_2025,
+           ncol = 1) +
+  plot_annotation(
+    title = "Fishing Days by Flag State (September–October 2022–2024 + September 2025)",
+    theme = theme_gfw() +
+      theme(plot.title = element_text(size = 12, face = "bold"))
+  )
+```
+### Maps
+
+#### Overall
+
+October 20-31, 2022-2024
+```{r, fig.width=5.5, fig.height=5}
+# === Set the date label ===
+date_label <- "October 20–31, 2022–2024"
+
+# === Filter and summarize fishing days ===
+f_days_rast <- f_eff %>%
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid) %>%
+  distinct() %>%
+  filter(
+    fishing_hours > 0,
+    date >= as.Date("2022-10-20") & date <= as.Date("2024-10-31"),
+    lubridate::month(date) == 10,
+    lubridate::day(date) >= 20,
+    lubridate::day(date) <= 31,
+    lubridate::year(date) %in% c(2022, 2023, 2024)
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>%
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.01,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# === Extract raster values to grid polygons ===
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# === Set bounding box for map ===
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# === Generate the map ===
+p_oct <- f_days_grid %>%
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>%
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(title = "Fishing days within Operation Kurukuru area",
+       subtitle = date_label) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 150),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+# === Show the map ===
+p_oct
+```
+KML code for map
+```{r}
+# Filter valid grid cells and transform to WGS84
+f_days_sf <- f_days_grid %>%
+  dplyr::filter(!is.na(fishing_days)) %>%
+  sf::st_transform(4326)
+
+# Set yellow → dark red palette
+palette <- colorRampPalette(c("yellow", "orange", "red", "darkred"))
+num_colors <- 100
+color_values <- palette(num_colors)
+
+# Apply limits 0-200 (squish)
+f_days_sf$fishing_days_capped <- pmin(150, pmax(0, f_days_sf$fishing_days))
+
+# Map to color bins
+f_days_sf$color_bin <- cut(
+  f_days_sf$fishing_days_capped,
+  breaks = seq(0, 150, length.out = num_colors + 1),
+  labels = FALSE,
+  include.lowest = TRUE
+)
+
+# Map to color palette
+f_days_sf$kml_color <- color_values[f_days_sf$color_bin]
+
+# Convert Hex to KML AABBGGRR format (semi-transparent)
+hex_to_kml <- function(hex_color, alpha = "88") {
+  hex_color <- substr(hex_color, 2, 7)
+  paste0(alpha, substr(hex_color, 5, 6), substr(hex_color, 3, 4), substr(hex_color, 1, 2))
+}
+f_days_sf$kml_color <- sapply(f_days_sf$kml_color, hex_to_kml)
+
+# === Minimal edits start here ===
+# Use your date label / window in filename and KML name
+# (If you have date_label defined upstream, you can use it in sprintf)
+kml_file <- "/Users/justinrizzari/Desktop/fishing_days_grid_oct20_31_2022_2024.kml"
+
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+<name>Fishing Days October 20–31, 2022–2024</name>
+<description>Fishing effort heatmap (yellow to dark red)</description>'
+# === Minimal edits end here ===
+
+kml_footer <- '</Document></kml>'
+
+# Generate KML placemarks
+kml_placemarks <- lapply(1:nrow(f_days_sf), function(i) {
+  coords <- sf::st_coordinates(sf::st_geometry(f_days_sf)[i])[, 1:2]
+
+  # Close polygon if needed
+  if (!all(coords[1, ] == coords[nrow(coords), ])) {
+    coords <- rbind(coords, coords[1, ])
+  }
+
+  poly_coords <- paste(sprintf("%.6f,%.6f,0", coords[, 1], coords[, 2]), collapse = " ")
+
+  sprintf('<Placemark>
+    <name>%.1f Fishing Days</name>
+    <Style>
+      <PolyStyle><color>%s</color><outline>0</outline></PolyStyle>
+    </Style>
+    <Polygon>
+      <outerBoundaryIs>
+        <LinearRing><coordinates>%s</coordinates></LinearRing>
+      </outerBoundaryIs>
+    </Polygon>
+  </Placemark>',
+    f_days_sf$fishing_days[i], f_days_sf$kml_color[i], poly_coords)
+})
+
+# Write KML file (NO bounding box)
+writeLines(c(kml_header, unlist(kml_placemarks), kml_footer), kml_file)
+
+cat("✅ KML file saved to", kml_file, "\n")
+```
+
+August 8 - September 8, 2025
+```{r, fig.width=5.5, fig.height=5}
+# === Set the date label ===
+date_label <- "August 8 – September 8, 2025"
+
+# === Filter and summarize effort ===
+f_days_rast <- f_eff %>%
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid) %>%
+  distinct() %>%
+  filter(
+    fishing_hours > 0,
+    date >= as.Date("2025-08-8") & date <= as.Date("2025-09-8")
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>%
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.01,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# === Extract raster values to grid ===
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# === Set bounding box ===
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# === Generate the map ===
+p_aug_sep <- f_days_grid %>%
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>%
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(title = "Fishing days within Operation Kurukuru area",
+       subtitle = date_label) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 150),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+# === Show the map ===
+p_aug_sep
+```
+KML code
+```{r}
+# Filter valid grid cells and transform to WGS84
+f_days_sf <- f_days_grid %>%
+  dplyr::filter(!is.na(fishing_days)) %>%
+  sf::st_transform(4326)
+
+# Set yellow → dark red palette
+palette <- colorRampPalette(c("yellow", "orange", "red", "darkred"))
+num_colors <- 100
+color_values <- palette(num_colors)
+
+# Apply limits 0-200 (squish)
+f_days_sf$fishing_days_capped <- pmin(150, pmax(0, f_days_sf$fishing_days))
+
+# Map to color bins
+f_days_sf$color_bin <- cut(
+  f_days_sf$fishing_days_capped,
+  breaks = seq(0, 150, length.out = num_colors + 1),
+  labels = FALSE,
+  include.lowest = TRUE
+)
+
+# Map to color palette
+f_days_sf$kml_color <- color_values[f_days_sf$color_bin]
+
+# Convert Hex to KML AABBGGRR format (semi-transparent)
+hex_to_kml <- function(hex_color, alpha = "88") {
+  hex_color <- substr(hex_color, 2, 7)
+  paste0(alpha, substr(hex_color, 5, 6), substr(hex_color, 3, 4), substr(hex_color, 1, 2))
+}
+f_days_sf$kml_color <- sapply(f_days_sf$kml_color, hex_to_kml)
+
+# --- Use your new window in the file name and KML title ---
+kml_file <- "/Users/justinrizzari/Desktop/fishing_days_grid_aug8_sep8_2025.kml"
+
+kml_header <- sprintf('<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+<name>Fishing Days %s</name>
+<description>Fishing effort heatmap (yellow to dark red)</description>', date_label)
+
+kml_footer <- '</Document></kml>'
+
+# Generate KML placemarks (same simple writer)
+kml_placemarks <- lapply(seq_len(nrow(f_days_sf)), function(i) {
+  coords <- sf::st_coordinates(sf::st_geometry(f_days_sf)[i])[, 1:2]
+
+  # Close polygon if needed
+  if (!all(coords[1, ] == coords[nrow(coords), ])) {
+    coords <- rbind(coords, coords[1, ])
+  }
+
+  poly_coords <- paste(sprintf("%.6f,%.6f,0", coords[, 1], coords[, 2]), collapse = " ")
+
+  sprintf('<Placemark>
+    <name>%.1f Fishing Days</name>
+    <Style>
+      <PolyStyle><color>%s</color><outline>0</outline></PolyStyle>
+    </Style>
+    <Polygon>
+      <outerBoundaryIs>
+        <LinearRing><coordinates>%s</coordinates></LinearRing>
+      </outerBoundaryIs>
+    </Polygon>
+  </Placemark>',
+    f_days_sf$fishing_days[i], f_days_sf$kml_color[i], poly_coords)
+})
+
+# Write KML (NO bounding box)
+writeLines(c(kml_header, unlist(kml_placemarks), kml_footer), kml_file)
+cat("✅ KML file saved to", kml_file, "\n")
+```
+
+Combine the two
+```{r, fig.width=10, fig.height=5}
+# === Combine the maps side-by-side with shared legend ===
+combined_map_fishing_day <- (p_oct + p_aug_sep) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+# === Display combined map ===
+combined_map_fishing_day
+
+# ggsave(plot = combined_map_fishing_day,
+#        filename = here::here('outputs', 'figures', 'op_kk_25', 'fishing_days_combined_patrol_prepatrol.png'),
+#        units = 'in',
+#        width = 10,
+#        height = 5,
+#        bg = 'white')
+```
+#### By year
+```{r, fig.height=5, fig.width=15}
+# ==== Store maps by year ====
+year_vec <- c(2022, 2023, 2024)
+map_list <- list()
+
+for (yr in year_vec) {
+  
+  # Label
+  date_label <- paste("October 20–31,", yr)
+  
+  # Filter, summarize, and rasterize
+  f_days_rast <- f_eff %>%
+    dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid) %>%
+    distinct() %>%
+    filter(
+      fishing_hours > 0,
+      lubridate::year(date) == yr,
+      lubridate::month(date) == 10,
+      lubridate::day(date) >= 20,
+      lubridate::day(date) <= 31
+    ) %>%
+    group_by(lon_bin, lat_bin, date) %>%
+    summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>%
+    group_by(lon_bin, lat_bin) %>%
+    summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+    filter(fishing_days > 0) %>%
+    fishwatchr::recenter_raster(
+      x_lab = "lon_bin",
+      y_lab = "lat_bin",
+      fill_lab = "fishing_days",
+      res = 0.01,
+      center = best_center
+    ) %>%
+    terra::rast(type = "xyz", crs = best_proj)
+  
+  # Extract raster to grid
+  f_days_grid <- terra::extract(
+    x = f_days_rast,
+    y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+    fun = "sum", na.rm = TRUE
+  )
+  f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+  
+  # Generate map
+  p <- f_days_grid %>%
+    mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>%
+    ggplot() +
+    geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+    geom_gfw_eez(center = 170) +
+    geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+    geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+            fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+    geom_gfw_land(center = 170) +
+    labs(title = "Fishing days within Operation Kurukuru area",
+         subtitle = date_label) +
+    scale_fill_gradientn(
+      colours = gfw_palette("map_effort_dark"),
+      limits = c(0, 150),
+      oob = scales::squish,
+      na.value = NA,
+      name = "Fishing days"
+    ) +
+    scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+    scale_y_continuous(expand = c(0, 0)) +
+    theme_gfw_map() +
+    theme(
+      plot.title    = element_text(size = 12),
+      plot.subtitle = element_text(size = 10),
+      axis.title    = element_blank(),
+      axis.text     = element_text(size = 8),
+      legend.text   = element_text(size = 10),
+      legend.title  = element_text(size = 12)
+    ) +
+    coord_sf(
+      xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+      ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+      crs = bounding_1$out_crs
+    )
+  
+  # Store plot in list
+  map_list[[as.character(yr)]] <- p
+}
+
+# ==== Combine all three maps with shared legend ====
+library(patchwork)
+
+combined_map_oct <- wrap_plots(map_list, ncol = 3) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+# Show final plot
+combined_map_oct
+
+# ggsave(plot = last_plot(),
+#   filename = here::here ('outputs', 'figures', 'op_kk_25', 'fishing_days_grid_aoi_patrol_year.png'))
+```
+
+#### Flag states
+China flag state
+```{r, fig.width=5.5, fig.height=5}
+# === Filter and rasterize Chinese-flagged fishing effort for October 20–31, 2022–2024 ===
+f_days_rast <- f_eff %>% 
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid, best_flag, best_vessel_class, eez) %>% 
+  distinct() %>% 
+  filter(
+    fishing_hours > 0,
+    best_flag == "CHN",
+    !eez %in% c("8454", "8449"),
+    lubridate::year(date) %in% c(2022, 2023, 2024),
+    lubridate::month(date) == 10,
+    lubridate::day(date) >= 20,
+    lubridate::day(date) <= 31
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>% 
+  group_by(lon_bin, lat_bin) %>% 
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>% 
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.1,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# === Extract values to grid ===
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# === Set bounding box ===
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# === Generate map ===
+p_chn <- f_days_grid %>% 
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>% 
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette('orange')[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)), 
+          fill = NA, color = gfw_palette('map_presence_dark')[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(
+    title = "Fishing days within Operation Kurukuru area\n(October 20–31, 2022–2024)",
+    subtitle = "Flag state: China"
+  ) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 100),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+# === Show plot ===
+p_chn
+
+# ggsave(plot = last_plot(),
+#   filename = here::here ('outputs', 'figures', 'op_kk_25', 'fishing_days_chn_patrol.png'))
+```
+KML code
+```{r}
+# Assumes f_days_grid is already built from your CHN pipeline above
+
+# Filter valid grid cells and transform to WGS84
+f_days_sf <- f_days_grid %>%
+  dplyr::filter(!is.na(fishing_days)) %>%
+  sf::st_transform(4326)
+
+# Set yellow → dark red palette
+palette <- colorRampPalette(c("yellow", "orange", "red", "darkred"))
+num_colors <- 100
+color_values <- palette(num_colors)
+
+# Apply limits 0-200 (squish)
+f_days_sf$fishing_days_capped <- pmin(100, pmax(0, f_days_sf$fishing_days))
+
+# Map to color bins
+f_days_sf$color_bin <- cut(
+  f_days_sf$fishing_days_capped,
+  breaks = seq(0, 100, length.out = num_colors + 1),
+  labels = FALSE,
+  include.lowest = TRUE
+)
+
+# Map to color palette
+f_days_sf$kml_color <- color_values[f_days_sf$color_bin]
+
+# Convert Hex to KML AABBGGRR format (semi-transparent)
+hex_to_kml <- function(hex_color, alpha = "88") {
+  hex_color <- substr(hex_color, 2, 7)
+  paste0(alpha, substr(hex_color, 5, 6), substr(hex_color, 3, 4), substr(hex_color, 1, 2))
+}
+f_days_sf$kml_color <- sapply(f_days_sf$kml_color, hex_to_kml)
+
+# File and KML header for CHN map
+kml_file <- "/Users/justinrizzari/Desktop/chn_fishing_days_oct20_31_2022_2024.kml"
+
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+<name>Fishing Days (CHN) — October 20–31, 2022–2024</name>
+<description>Fishing effort heatmap (yellow to dark red)</description>'
+
+kml_footer <- '</Document></kml>'
+
+# Generate KML placemarks (simple single-ring writer)
+kml_placemarks <- lapply(seq_len(nrow(f_days_sf)), function(i) {
+  coords <- sf::st_coordinates(sf::st_geometry(f_days_sf)[i])[, 1:2]
+
+  # Close polygon if needed
+  if (!all(coords[1, ] == coords[nrow(coords), ])) {
+    coords <- rbind(coords, coords[1, ])
+  }
+
+  poly_coords <- paste(sprintf("%.6f,%.6f,0", coords[, 1], coords[, 2]), collapse = " ")
+
+  sprintf('<Placemark>
+    <name>%.1f Fishing Days</name>
+    <Style>
+      <PolyStyle><color>%s</color><outline>0</outline></PolyStyle>
+    </Style>
+    <Polygon>
+      <outerBoundaryIs>
+        <LinearRing><coordinates>%s</coordinates></LinearRing>
+      </outerBoundaryIs>
+    </Polygon>
+  </Placemark>',
+    f_days_sf$fishing_days[i], f_days_sf$kml_color[i], poly_coords)
+})
+
+# Write KML (NO bounding box)
+writeLines(c(kml_header, unlist(kml_placemarks), kml_footer), kml_file)
+cat("✅ KML file saved to", kml_file, "\n")
+```
+
+Taiwan flag state
+```{r, fig.width=5.5, fig.height=5}
+# === Filter and rasterize Taiwan-flagged fishing effort for October 20–31, 2022–2024 ===
+f_days_rast <- f_eff %>% 
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid, best_flag, best_vessel_class, eez) %>% 
+  distinct() %>% 
+  filter(
+    fishing_hours > 0,
+    best_flag == "TWN",
+    !eez %in% c("8454", "8449"),
+    lubridate::year(date) %in% c(2022, 2023, 2024),
+    lubridate::month(date) == 10,
+    lubridate::day(date) >= 20,
+    lubridate::day(date) <= 31
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>% 
+  group_by(lon_bin, lat_bin) %>% 
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>% 
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.1,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# === Extract values to grid ===
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# === Set bounding box ===
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# === Plot ===
+p_twn <- f_days_grid %>% 
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>% 
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette('orange')[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)), 
+          fill = NA, color = gfw_palette('map_presence_dark')[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(
+    title = "Fishing days within Operation Kurukuru area\n(October 20–31, 2022–2024)",
+    subtitle = "Flag state: Fishing Entity of Taiwan"
+  ) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 100),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+# === Show map ===
+p_twn
+
+# ggsave(plot = last_plot(),
+#   filename = here::here ('outputs', 'figures', 'op_kk_25', 'fishing_days_twn_patrol.png'))
+```
+KML code
+```{r}
+# Assumes f_days_grid is already built from your TWN pipeline above
+
+# Filter valid grid cells and transform to WGS84
+f_days_sf <- f_days_grid %>%
+  dplyr::filter(!is.na(fishing_days)) %>%
+  sf::st_transform(4326)
+
+# Set yellow → dark red palette
+palette <- colorRampPalette(c("yellow", "orange", "red", "darkred"))
+num_colors <- 100
+color_values <- palette(num_colors)
+
+# Apply limits 0-200 (squish)
+f_days_sf$fishing_days_capped <- pmin(100, pmax(0, f_days_sf$fishing_days))
+
+# Map to color bins
+f_days_sf$color_bin <- cut(
+  f_days_sf$fishing_days_capped,
+  breaks = seq(0, 100, length.out = num_colors + 1),
+  labels = FALSE,
+  include.lowest = TRUE
+)
+
+# Map to color palette
+f_days_sf$kml_color <- color_values[f_days_sf$color_bin]
+
+# Convert Hex to KML AABBGGRR format (semi-transparent)
+hex_to_kml <- function(hex_color, alpha = "88") {
+  hex_color <- substr(hex_color, 2, 7)
+  paste0(alpha, substr(hex_color, 5, 6), substr(hex_color, 3, 4), substr(hex_color, 1, 2))
+}
+f_days_sf$kml_color <- sapply(f_days_sf$kml_color, hex_to_kml)
+
+# File and KML header for TWN map
+kml_file <- "/Users/justinrizzari/Desktop/twn_fishing_days_oct20_31_2022_2024.kml"
+
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+<name>Fishing Days (TWN) — October 20–31, 2022–2024</name>
+<description>Fishing effort heatmap (yellow to dark red)</description>'
+
+kml_footer <- '</Document></kml>'
+
+# Generate KML placemarks (simple single-ring writer)
+kml_placemarks <- lapply(seq_len(nrow(f_days_sf)), function(i) {
+  coords <- sf::st_coordinates(sf::st_geometry(f_days_sf)[i])[, 1:2]
+
+  # Close polygon if needed
+  if (!all(coords[1, ] == coords[nrow(coords), ])) {
+    coords <- rbind(coords, coords[1, ])
+  }
+
+  poly_coords <- paste(sprintf("%.6f,%.6f,0", coords[, 1], coords[, 2]), collapse = " ")
+
+  sprintf('<Placemark>
+    <name>%.1f Fishing Days</name>
+    <Style>
+      <PolyStyle><color>%s</color><outline>0</outline></PolyStyle>
+    </Style>
+    <Polygon>
+      <outerBoundaryIs>
+        <LinearRing><coordinates>%s</coordinates></LinearRing>
+      </outerBoundaryIs>
+    </Polygon>
+  </Placemark>',
+    f_days_sf$fishing_days[i], f_days_sf$kml_color[i], poly_coords)
+})
+
+# Write KML (NO bounding box)
+writeLines(c(kml_header, unlist(kml_placemarks), kml_footer), kml_file)
+cat("✅ KML file saved to", kml_file, "\n")
+```
+
+Korea flag state
+```{r, fig.width=5.5, fig.height=5}
+# === Filter and rasterize Korea-flagged fishing effort for October 20–31, 2022–2024 ===
+f_days_rast <- f_eff %>% 
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid, best_flag, best_vessel_class, eez) %>% 
+  distinct() %>% 
+  filter(
+    fishing_hours > 0,
+    best_flag == "KOR",
+    !eez %in% c("8454", "8449"),
+    lubridate::year(date) %in% c(2022, 2023, 2024),
+    lubridate::month(date) == 10,
+    lubridate::day(date) >= 20,
+    lubridate::day(date) <= 31
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>% 
+  group_by(lon_bin, lat_bin) %>% 
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>% 
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.1,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# === Extract values to grid ===
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# === Set bounding box ===
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# === Plot ===
+p_kor <- f_days_grid %>% 
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>% 
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette('orange')[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)), 
+          fill = NA, color = gfw_palette('map_presence_dark')[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(
+    title = "Fishing days within Operation Kurukuru area\n(October 20–31, 2022–2024)",
+    subtitle = "Flag state: Korea"
+  ) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 100),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+# === Show map ===
+p_kor
+
+# ggsave(plot = last_plot(),
+#   filename = here::here ('outputs', 'figures', 'op_kk_25', 'fishing_days_kor_patrol.png'))
+```
+KML code
+```{r}
+# Assumes f_days_grid is already built from your KOR pipeline above
+
+# Filter valid grid cells and transform to WGS84
+f_days_sf <- f_days_grid %>%
+  dplyr::filter(!is.na(fishing_days)) %>%
+  sf::st_transform(4326)
+
+# Set yellow → dark red palette
+palette <- colorRampPalette(c("yellow", "orange", "red", "darkred"))
+num_colors <- 100
+color_values <- palette(num_colors)
+
+# Apply limits 0-200 (squish)
+f_days_sf$fishing_days_capped <- pmin(100, pmax(0, f_days_sf$fishing_days))
+
+# Map to color bins
+f_days_sf$color_bin <- cut(
+  f_days_sf$fishing_days_capped,
+  breaks = seq(0, 100, length.out = num_colors + 1),
+  labels = FALSE,
+  include.lowest = TRUE
+)
+
+# Map to color palette
+f_days_sf$kml_color <- color_values[f_days_sf$color_bin]
+
+# Convert Hex to KML AABBGGRR format (semi-transparent)
+hex_to_kml <- function(hex_color, alpha = "88") {
+  hex_color <- substr(hex_color, 2, 7)
+  paste0(alpha, substr(hex_color, 5, 6), substr(hex_color, 3, 4), substr(hex_color, 1, 2))
+}
+f_days_sf$kml_color <- sapply(f_days_sf$kml_color, hex_to_kml)
+
+# File and KML header for KOR map
+kml_file <- "/Users/justinrizzari/Desktop/kor_fishing_days_oct20_31_2022_2024.kml"
+
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+<name>Fishing Days (KOR) — October 20–31, 2022–2024</name>
+<description>Fishing effort heatmap (yellow to dark red)</description>'
+
+kml_footer <- '</Document></kml>'
+
+# Generate KML placemarks (simple single-ring writer)
+kml_placemarks <- lapply(seq_len(nrow(f_days_sf)), function(i) {
+  coords <- sf::st_coordinates(sf::st_geometry(f_days_sf)[i])[, 1:2]
+
+  # Close polygon if needed
+  if (!all(coords[1, ] == coords[nrow(coords), ])) {
+    coords <- rbind(coords, coords[1, ])
+  }
+
+  poly_coords <- paste(sprintf("%.6f,%.6f,0", coords[, 1], coords[, 2]), collapse = " ")
+
+  sprintf('<Placemark>
+    <name>%.1f Fishing Days</name>
+    <Style>
+      <PolyStyle><color>%s</color><outline>0</outline></PolyStyle>
+    </Style>
+    <Polygon>
+      <outerBoundaryIs>
+        <LinearRing><coordinates>%s</coordinates></LinearRing>
+      </outerBoundaryIs>
+    </Polygon>
+  </Placemark>',
+    f_days_sf$fishing_days[i], f_days_sf$kml_color[i], poly_coords)
+})
+
+# Write KML (NO bounding box)
+writeLines(c(kml_header, unlist(kml_placemarks), kml_footer), kml_file)
+cat("✅ KML file saved to", kml_file, "\n")
+```
+
+All other flag states
+```{r, fig.width=5.5, fig.height=5}
+# Filter and rasterize non-CHN/TWN/KOR flagged fishing effort for October 20–31, 2022–2024
+f_days_rast <- f_eff %>% 
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid, best_flag, best_vessel_class) %>% 
+  distinct() %>% 
+  filter(
+    fishing_hours > 0,
+    !(best_flag %in% c("CHN", "TWN", "KOR")),
+    lubridate::year(date) %in% c(2022, 2023, 2024),
+    lubridate::month(date) == 10,
+    lubridate::day(date) >= 20,
+    lubridate::day(date) <= 31
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>% 
+  group_by(lon_bin, lat_bin) %>% 
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>% 
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.1,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# Extract values to grid
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# Set bounding box
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# Plot
+p_others <- f_days_grid %>% 
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>% 
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)), 
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(
+    title = "Fishing days within Operation Kurukuru area\n(October 20–31, 2022–2024)",
+    subtitle = "Flag state: All others"
+  ) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 100),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title    = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title    = element_blank(),
+    axis.text     = element_text(size = 8),
+    legend.text   = element_text(size = 10),
+    legend.title  = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]), 
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]), 
+    crs = bounding_1$out_crs
+  )
+
+# Display the map
+p_others
+
+# ggsave(plot = last_plot(),
+#   filename = here::here ('outputs', 'figures', 'op_kk_25', 'fishing_days_others_patrol.png'))
+```
+
+```{r, fig.height=10, fig.width=10}
+# Remove legends and adjust margins
+p_chn_no_legend <- p_chn + theme(legend.position = "none", plot.margin = margin(0, 0, 0, 0))
+p_twn_no_legend <- p_twn + theme(legend.position = "none", plot.margin = margin(0, 0, 0, 0))
+p_kor_no_legend <- p_kor + theme(legend.position = "none", plot.margin = margin(0, 0, 0, 0))
+p_others_no_legend <- p_others + theme(legend.position = "none", plot.margin = margin(0, 0, 0, 0))
+
+# Function to extract the legend
+g_legend <- function(my_plot) {
+  tmp <- ggplot_gtable(ggplot_build(my_plot))
+  legend <- tmp$grobs[[which(sapply(tmp$grobs, function(x) x$name) == "guide-box")]]
+  return(legend)
+}
+
+# Extract legend from one of the plots
+legend <- g_legend(p_chn)
+
+# Arrange plots in one row and legend below
+combined_plot <- grid.arrange(
+  arrangeGrob(p_chn_no_legend, p_twn_no_legend, p_kor_no_legend, p_others_no_legend, ncol = 2),
+  legend,
+  ncol = 1,
+  heights = c(1, 0.1)  # Adjust height for legend spacing
+)
+
+# ggsave(
+#   filename = here::here('outputs', 'figures', 'op_kk_25', 'fishing_days_flag_combined.png'),
+#   plot = combined_plot,
+#   width = 10,
+#   height = 10,
+#   units = "in",
+#   dpi = 300,
+#   bg = "white")
+```
+```{r}
+library(dplyr)
+library(lubridate)
+
+# All flags across the whole window
+flag_all <- f_eff %>%
+  select(date, ssvid, fishing_hours, best_flag, eez) %>%
+  distinct() %>%
+  filter(
+    fishing_hours > 0,
+    year(date) %in% c(2022, 2023, 2024),
+    month(date) == 10,
+    day(date) >= 20, day(date) <= 31,
+    !eez %in% c("8454", "8449")
+  ) %>%
+  mutate(flag = if_else(is.na(best_flag) | best_flag == "", "Unknown", best_flag)) %>%
+  group_by(flag) %>%
+  summarise(n_vessels = n_distinct(ssvid, na.rm = TRUE), .groups = "drop") %>%
+  arrange(desc(n_vessels)) %>%
+  mutate(
+    total_vessels = sum(n_vessels),
+    pct = 100 * n_vessels / total_vessels
+  )
+
+flag_all
+```
+
+
+#### Fishing gears
+Longline
+```{r, fig.width=5.5, fig.height=5}
+f_days_rast <- f_eff %>% 
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid, best_flag, best_vessel_class) %>% 
+  distinct() %>% 
+  filter(
+    fishing_hours > 0,
+    best_vessel_class == "drifting_longlines",
+    lubridate::year(date) %in% c(2022, 2023, 2024),
+    lubridate::month(date) == 10,
+    lubridate::day(date) >= 20,
+    lubridate::day(date) <= 31
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>% 
+  group_by(lon_bin, lat_bin) %>% 
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>%
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.1,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# Set bounding box
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# Plot
+p_ll <- f_days_grid %>% 
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>% 
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(
+    title = "Fishing days within Operation Kurukuru area\n(October 20–31, 2022–2024)",
+    subtitle = "Longline vessels"
+  ) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 150),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+p_ll
+```
+Tuna purse seines
+```{r, fig.width=5.5, fig.height=5}
+f_days_rast <- f_eff %>% 
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid, best_flag, best_vessel_class) %>% 
+  distinct() %>% 
+  filter(
+    fishing_hours > 0,
+    best_vessel_class == "tuna_purse_seines",
+    lubridate::year(date) %in% c(2022, 2023, 2024),
+    lubridate::month(date) == 10,
+    lubridate::day(date) >= 20,
+    lubridate::day(date) <= 31
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>%
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.1,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# Set bounding box
+bounding_1 <- transform_box(
+  xlim = c(bbox[1,"x_min"], bbox[1,"x_max"]),
+  ylim = c(bbox[1,"y_min"], bbox[1,"y_max"]),
+  output_crs = best_proj
+)
+
+# Plot
+p_ps <- f_days_grid %>% 
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>% 
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(
+    title = "Fishing days within Operation Kurukuru area\n(October 20–31, 2022–2024)",
+    subtitle = "Tuna purse seine vessels"
+  ) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 15),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[['xmin']], bounding_1$box_out[['xmax']]),
+    ylim = c(bounding_1$box_out[['ymin']], bounding_1$box_out[['ymax']]),
+    crs = bounding_1$out_crs
+  )
+
+p_ps
+```
+Combined plots of longline and purse seine vessels
+```{r, fig.width=12, fig.height=6}
+combined_gear_plot <- p_ll + p_ps
+combined_gear_plot
+
+# ggsave(plot = combined_gear_plot,
+#        filename = here::here('outputs', 'figures', 'op_kk_25', 'fishing_days_gear.png'),
+#        units = 'in',
+#        width = 12,
+#        height = 6,
+#        bg = 'white')
+```
+
+#### Registry
+Patrol period over last three years (October 20-31, 2022-2024)
+MAKE SURE TO CHANGE IF NEEDED
+
+##### FFA
+MAKE SURE TO CHANGE THE QUERY TO THE AUTHORIZATION YOU WANT
+```{r}
+auth_code = "FFA"
+```
+
+```{r}
+q_fishing_auth_ffa <- readr::read_file(here::here("queries", "op_kk_25", "q_fishing_hours_auth.sql"))
+```
+
+```{r}
+f_eff_auth_ffa <- fishwatchr::gfw_query(query = q_fishing_auth_ffa,
+                               run_query = TRUE,
+                               con = con)$data
+```
+
+```{r}
+f_eff_auth_ffa %>%
+  filter(lubridate::year(date) %in% c(2022, 2023, 2024),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31) %>%
+  summarise(n_vessels = n_distinct(ssvid, na.rm = TRUE))
+```
+
+```{r, fig.width=6, fig.height=5}
+# === Filter, summarize, and rasterize effort for October 20–31, 2022–2024 ===
+f_days_rast <- f_eff_auth_ffa %>% 
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid) %>% 
+  distinct() %>%
+  filter(fishing_hours > 0,
+         lubridate::year(date) %in% c(2022, 2023, 2024),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>% 
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.1,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# === Extract effort to grid ===
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# === Set bounding box ===
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# === Create final map ===
+p_ffa <- f_days_grid %>% 
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>% 
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)), 
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(
+    title = "Fishing days within Operation Kurukuru area\nby FFA registered vessels",
+    subtitle = "October 20–31, 2022–2024"
+  ) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 100),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(
+    breaks = c(140, 160, 180, -160, -140),
+    expand = c(0, 0)
+  ) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]), 
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]), 
+    crs = bounding_1$out_crs
+  )
+
+# === Show the plot ===
+p_ffa
+```
+KML code
+```{r}
+# Assumes f_days_grid is already built from your FFA pipeline above
+
+# Filter valid grid cells and transform to WGS84
+f_days_sf <- f_days_grid %>%
+  dplyr::filter(!is.na(fishing_days)) %>%
+  sf::st_transform(4326)
+
+# Set yellow → dark red palette
+palette <- colorRampPalette(c("yellow", "orange", "red", "darkred"))
+num_colors <- 100
+color_values <- palette(num_colors)
+
+# Apply limits 0-200 (squish)
+f_days_sf$fishing_days_capped <- pmin(100, pmax(0, f_days_sf$fishing_days))
+
+# Map to color bins
+f_days_sf$color_bin <- cut(
+  f_days_sf$fishing_days_capped,
+  breaks = seq(0, 100, length.out = num_colors + 1),
+  labels = FALSE,
+  include.lowest = TRUE
+)
+
+# Map to color palette
+f_days_sf$kml_color <- color_values[f_days_sf$color_bin]
+
+# Convert Hex to KML AABBGGRR format (semi-transparent)
+hex_to_kml <- function(hex_color, alpha = "88") {
+  hex_color <- substr(hex_color, 2, 7)
+  paste0(alpha, substr(hex_color, 5, 6), substr(hex_color, 3, 4), substr(hex_color, 1, 2))
+}
+f_days_sf$kml_color <- sapply(f_days_sf$kml_color, hex_to_kml)
+
+# File + KML header for FFA map
+kml_file <- "/Users/justinrizzari/Desktop/ffa_fishing_days_oct20_31_2022_2024.kml"
+
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+<name>Fishing days within Operation Kurukuru area — FFA registered vessels (October 20–31, 2022–2024)</name>
+<description>Fishing effort heatmap (yellow to dark red)</description>'
+
+kml_footer <- '</Document></kml>'
+
+# Generate KML placemarks (simple single-ring writer)
+kml_placemarks <- lapply(seq_len(nrow(f_days_sf)), function(i) {
+  coords <- sf::st_coordinates(sf::st_geometry(f_days_sf)[i])[, 1:2]
+
+  # Close polygon if needed
+  if (!all(coords[1, ] == coords[nrow(coords), ])) {
+    coords <- rbind(coords, coords[1, ])
+  }
+
+  poly_coords <- paste(sprintf("%.6f,%.6f,0", coords[, 1], coords[, 2]), collapse = " ")
+
+  sprintf('<Placemark>
+    <name>%.1f Fishing Days</name>
+    <Style>
+      <PolyStyle><color>%s</color><outline>0</outline></PolyStyle>
+    </Style>
+    <Polygon>
+      <outerBoundaryIs>
+        <LinearRing><coordinates>%s</coordinates></LinearRing>
+      </outerBoundaryIs>
+    </Polygon>
+  </Placemark>',
+    f_days_sf$fishing_days[i], f_days_sf$kml_color[i], poly_coords)
+})
+
+# Write KML (NO bounding box)
+writeLines(c(kml_header, unlist(kml_placemarks), kml_footer), kml_file)
+cat("✅ KML file saved to", kml_file, "\n")
+```
+
+##### WCPFC
+```{r}
+auth_code = "WCPFC"
+```
+
+```{r}
+q_fishing_auth_wcpfc <- readr::read_file(here::here("queries", "op_kk_25", "q_fishing_hours_auth.sql"))
+```
+
+```{r}
+f_eff_auth_wcpfc <- fishwatchr::gfw_query(query = q_fishing_auth_wcpfc,
+                               run_query = TRUE,
+                               con = con)$data
+```
+
+Create a new data set excluding ssvids in WCPFC that are present in the FFA dataset
+```{r}
+f_eff_auth_wcpfc_filtered <- f_eff_auth_wcpfc %>%
+  filter(!(ssvid %in% f_eff_auth_ffa$ssvid))
+```
+
+```{r}
+f_eff_auth_wcpfc_filtered %>%
+  filter(lubridate::year(date) %in% c(2022, 2023, 2024),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31) %>%
+  summarise(n_vessels = n_distinct(ssvid, na.rm = TRUE))
+```
+
+```{r, fig.width=6, fig.height=5}
+# === Filter, summarize, and rasterize effort for October 20–31, 2022–2024 ===
+f_days_rast <- f_eff_auth_wcpfc_filtered %>% 
+  dplyr::select(date, lon_bin, lat_bin, fishing_hours, ssvid) %>% 
+  distinct() %>%
+  filter(fishing_hours > 0,
+         lubridate::year(date) %in% c(2022, 2023, 2024),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(fishing_days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(fishing_days = sum(fishing_days, na.rm = TRUE), .groups = "keep") %>%
+  filter(fishing_days > 0) %>%
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "fishing_days",
+    res = 0.1,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# === Extract effort to grid ===
+f_days_grid <- terra::extract(
+  x = f_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+f_days_grid <- merge(grid_sf, f_days_grid, by = "ID")
+
+# === Set bounding box ===
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# === Create final map ===
+p_wcpfc <- f_days_grid %>% 
+  mutate(fishing_days = if_else(fishing_days == 0, as.numeric(NA), fishing_days)) %>% 
+  ggplot() +
+  geom_sf(aes(fill = fishing_days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)), 
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(
+    title = "Fishing days within Operation Kurukuru area\nby WCPFC (non-FFA) registered vessels",
+    subtitle = "October 20–31, 2022–2024"
+  ) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 100),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Fishing days"
+  ) +
+  scale_x_continuous(
+    breaks = c(140, 160, 180, -160, -140),
+    expand = c(0, 0)
+  ) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]), 
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]), 
+    crs = bounding_1$out_crs
+  )
+
+# === Show the plot ===
+p_wcpfc
+```
+KML code
+```{r}
+# Assumes f_days_grid is already built from your WCPFC (non-FFA) pipeline above
+
+# Filter valid grid cells and transform to WGS84
+f_days_sf <- f_days_grid %>%
+  dplyr::filter(!is.na(fishing_days)) %>%
+  sf::st_transform(4326)
+
+# Set yellow → dark red palette
+palette <- colorRampPalette(c("yellow", "orange", "red", "darkred"))
+num_colors <- 100
+color_values <- palette(num_colors)
+
+# Apply limits 0-200 (squish)
+f_days_sf$fishing_days_capped <- pmin(100, pmax(0, f_days_sf$fishing_days))
+
+# Map to color bins
+f_days_sf$color_bin <- cut(
+  f_days_sf$fishing_days_capped,
+  breaks = seq(0, 100, length.out = num_colors + 1),
+  labels = FALSE,
+  include.lowest = TRUE
+)
+
+# Map to color palette
+f_days_sf$kml_color <- color_values[f_days_sf$color_bin]
+
+# Convert Hex to KML AABBGGRR format (semi-transparent)
+hex_to_kml <- function(hex_color, alpha = "88") {
+  hex_color <- substr(hex_color, 2, 7)
+  paste0(alpha, substr(hex_color, 5, 6), substr(hex_color, 3, 4), substr(hex_color, 1, 2))
+}
+f_days_sf$kml_color <- sapply(f_days_sf$kml_color, hex_to_kml)
+
+# File + KML header for WCPFC (non-FFA) map
+kml_file <- "/Users/justinrizzari/Desktop/wcpfc_non_ffa_fishing_days_oct20_31_2022_2024.kml"
+
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+<name>Fishing days within Operation Kurukuru area — WCPFC (non-FFA) registered vessels (October 20–31, 2022–2024)</name>
+<description>Fishing effort heatmap (yellow to dark red)</description>'
+
+kml_footer <- '</Document></kml>'
+
+# Generate KML placemarks (simple single-ring writer)
+kml_placemarks <- lapply(seq_len(nrow(f_days_sf)), function(i) {
+  coords <- sf::st_coordinates(sf::st_geometry(f_days_sf)[i])[, 1:2]
+
+  # Close polygon if needed
+  if (!all(coords[1, ] == coords[nrow(coords), ])) {
+    coords <- rbind(coords, coords[1, ])
+  }
+
+  poly_coords <- paste(sprintf("%.6f,%.6f,0", coords[, 1], coords[, 2]), collapse = " ")
+
+  sprintf('<Placemark>
+    <name>%.1f Fishing Days</name>
+    <Style>
+      <PolyStyle><color>%s</color><outline>0</outline></PolyStyle>
+    </Style>
+    <Polygon>
+      <outerBoundaryIs>
+        <LinearRing><coordinates>%s</coordinates></LinearRing>
+      </outerBoundaryIs>
+    </Polygon>
+  </Placemark>',
+    f_days_sf$fishing_days[i], f_days_sf$kml_color[i], poly_coords)
+})
+
+# Write KML (NO bounding box)
+writeLines(c(kml_header, unlist(kml_placemarks), kml_footer), kml_file)
+cat("✅ KML file saved to", kml_file, "\n")
+```
+
+Combined registry figure
+```{r, fig.width=12, fig.height=6}
+# Combine the maps side-by-side with shared legend
+combined_reg_plot <- (p_ffa + p_wcpfc) +
+  plot_layout(guides = "collect") & 
+  theme(legend.position = "bottom")  # or "bottom" if preferred
+
+# Display
+combined_reg_plot
+
+# ggsave(plot = combined_reg_plot,
+#        filename = here::here('outputs', 'figures', 'op_kk_25', 'fishing_days_registry.png'),
+#        units = 'in',
+#        width = 12,
+#        height = 6,
+#        bg = 'white')
+```
+
+##### Year on year differences
+NOTE THAT THE QUERY BELOW ONLY CALCULATES NEW VESSELS SINCE THE LAST BRIEF WAS DONE
+FOR OPIC25 - SO THIS IS ONLY NEW VESSELS FROM JUNE 30-UP UNTIL NOW
+```{r}
+q_auth <- readr::read_file(here::here("queries", "op_kk_25", "q_auth.sql"))
+```
+
+```{r}
+auth_data <- fishwatchr::gfw_query(query = q_auth,
+                               run_query = TRUE,
+                               con = con)$data
+```
+
+Don't use below code it was done for OPIC25
+```{r}
+# # Ensure dates are in Date format
+# auth_data <- auth_data %>%
+#   mutate(
+#     authorized_from = as.Date(authorized_from),
+#     authorized_to = as.Date(authorized_to)
+#   )
+# 
+# # First get the list of vessels present in 2022–2024
+# prior_vessels <- auth_data %>%
+#   filter(year(authorized_from) <= 2024) %>%
+#   distinct(ssvid) %>%
+#   pull(ssvid)
+# 
+# # Now filter to vessels with their *first authorization in 2025* AND not in prior list
+# new_2025_vessels <- auth_data %>%
+#   filter(year(authorized_from) == 2025) %>%
+#   filter(!ssvid %in% prior_vessels)
+```
+
+```{r}
+# Ensure dates are in Date format
+auth_data <- auth_data %>%
+  mutate(
+    authorized_from = as.Date(authorized_from),
+    authorized_to = as.Date(authorized_to)
+  )
+
+# Identify vessels that had any authorization prior to July 1, 2025
+prior_vessels <- auth_data %>%
+  filter(authorized_from < as.Date("2025-07-01")) %>%
+  distinct(ssvid) %>%
+  pull(ssvid)
+
+# Now filter to vessels whose first authorization is between July 1 and Sep 8, 2025
+new_vessels <- auth_data %>%
+  filter(
+    authorized_from > as.Date("2025-06-30"),
+    authorized_from <= as.Date("2025-09-15"),
+    !ssvid %in% prior_vessels
+  ) %>%
+  distinct(ssvid, .keep_all = TRUE)
+
+# Write to CSV
+write_csv(new_vessels, "new_vessels_post_jun30_2025.csv")
+```
+
+##### WCPFC vessels with no port pisit in last year
+THIS STILL NEEDS TWEAKING AND CONFIRMATION
+QUERY WORKS GOOD IN BQ BUT FOR SOME REASON NOT IN R
+
+```{r}
+q_port_no1yr <- readr::read_file(here::here("queries", "op_kk_25", "fishing_aoi_no_port_visit_1yr.sql"))
+```
+
+```{r}
+port_no1yr <- fishwatchr::gfw_query(query = q_port_no1yr,
+                               run_query = TRUE,
+                               con = con)$data
+```
+
+## Carrier vessels
+
+```{r}
+q_carrier <- readr::read_file(here::here("queries", "op_kk_25", "q_carrier_hours.sql"))
+```
+
+```{r}
+c_eff <- fishwatchr::gfw_query(query = q_carrier,
+                               run_query = TRUE,
+                               con = con)$data
+```
+
+Save local version of data
+
+```{r}
+# c_eff %>% write_rds(here::here("data", "op_kk_25", "carrier_hours.rds"))
+# c_eff <-   read_rds(here::here("data", "op_kk_25", "carrier_hours.rds"))
+```
+
+Summary of number of vessels for reporting
+Make sure to specify date range of interest
+
+Historical patrol period, October 20-31, 2022-2024
+```{r}
+c_eff %>%
+  filter(date >= as.Date("2022-10-20") & date <= as.Date("2024-10-31"),
+         lubridate::month(date) == 10,
+         lubridate::day(date) >= 20,
+         lubridate::day(date) <= 31,
+         lubridate::year(date) %in% c(2022, 2023, 2024),
+         hours > 0) %>%
+  summarise(n_vessels = n_distinct(ssvid, na.rm = TRUE))
+```
+
+Pre patrol period, August 8 to September 8, 2025
+```{r}
+c_eff %>%
+  filter(date >= as.Date("2025-08-8") & date <= as.Date("2025-09-8"),
+         hours > 0) %>%
+  summarise(n_vessels = n_distinct(ssvid, na.rm = TRUE))
+```
+
+#### Map
+October 20-31, 2022-2024
+```{r, fig.width=5.5, fig.height=5}
+# Set the date label
+date_label <- "October 20–31, 2022–2024"
+
+# Filter and summarize effort
+c_days_rast <- c_eff %>%
+  # filter(
+  #   avg_speed_knots > 0.1,      # exclude anchored/dead AIS
+  #   avg_speed_knots < 5.5,      # loitering behavior
+  #   max_speed_knots < 8         # exclude high-speed passes
+  # ) %>%
+  dplyr::select(date, lon_bin, lat_bin, hours, ssvid) %>%
+  distinct() %>%
+  filter(
+    hours > 0,
+    date >= as.Date("2022-10-20") & date <= as.Date("2024-10-31"),
+    lubridate::month(date) == 10,
+    lubridate::day(date) >= 20,
+    lubridate::day(date) <= 31,
+    lubridate::year(date) %in% c(2022, 2023, 2024)
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(days = sum(days, na.rm = TRUE), .groups = "keep") %>%
+  filter(days > 0) %>%
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "days",
+    res = 0.01,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# Extract raster to grid
+c_days_grid <- terra::extract(
+  x = c_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+c_days_grid <- merge(grid_sf, c_days_grid, by = "ID")
+
+# Set bounding box
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# Generate the map
+c_oct <- c_days_grid %>%
+  mutate(days = if_else(days == 0, as.numeric(NA), days)) %>%
+  ggplot() +
+  geom_sf(aes(fill = days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(title = "Carrier vessel activity within Operation Kurukuru area",
+       subtitle = date_label) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 60),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+# Show map
+c_oct
+```
+
+August 8 - September 8, 2025
+```{r, fig.width=5.5, fig.height=5}
+# Set the date label
+date_label <- "August 8 – September 8, 2025"
+
+# Filter and summarize effort
+c_days_rast <- c_eff %>%
+  dplyr::select(date, lon_bin, lat_bin, hours, ssvid) %>%
+  distinct() %>%
+  filter(
+    hours > 0,
+    date >= as.Date("2025-08-8") & date <= as.Date("2025-09-8")
+  ) %>%
+  group_by(lon_bin, lat_bin, date) %>%
+  summarise(days = n_distinct(ssvid, na.rm = TRUE), .groups = "keep") %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(days = sum(days, na.rm = TRUE), .groups = "keep") %>%
+  filter(days > 0) %>%
+  fishwatchr::recenter_raster(
+    x_lab = "lon_bin",
+    y_lab = "lat_bin",
+    fill_lab = "days",
+    res = 0.01,
+    center = best_center
+  ) %>%
+  terra::rast(type = "xyz", crs = best_proj)
+
+# Extract raster to grid
+c_days_grid <- terra::extract(
+  x = c_days_rast,
+  y = grid_sf %>% st_transform(best_proj) %>% terra::vect(),
+  fun = "sum", na.rm = TRUE
+)
+c_days_grid <- merge(grid_sf, c_days_grid, by = "ID")
+
+# Set bounding box
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# Generate the map
+c_aug_sep <- c_days_grid %>%
+  mutate(days = if_else(days == 0, as.numeric(NA), days)) %>%
+  ggplot() +
+  geom_sf(aes(fill = days), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = 170) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = 170) +
+  labs(title = "Carrier vessel activity within Operation Kurukuru area",
+       subtitle = date_label) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark"),
+    limits = c(0, 60),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Days"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title    = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title    = element_blank(),
+    axis.text     = element_text(size = 8),
+    legend.text   = element_text(size = 10),
+    legend.title  = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+# Show map
+c_aug_sep
+```
+
+```{r, fig.width=11, fig.height=5}
+# Combine the maps side-by-side with shared legend
+combined_carrier_map <- (c_oct + c_aug_sep) +
+  plot_layout(guides = "collect") & 
+  theme(legend.position = "bottom")  # or "bottom" if preferred
+
+# Display
+combined_carrier_map
+
+# ggsave(plot = combined_carrier_map,
+#        filename = here::here('outputs', 'figures', 'op_kk_25', 'carrier_activity_patrol_prepatrol.png'),
+#        units = 'in',
+#        width = 11,
+#        height = 5,
+#        bg = 'white')
+```
+
+## Encounters
+
+Query all encounters in the area of interest during patrol period
+Note that q_encounters_2 should be used as it adds additonal vessel information
+
+```{r}
+q_encounters <- readr::read_file(here::here("queries", "op_kk_25", "q_encounters_2.sql"))
+```
+
+```{r}
+enc <- fishwatchr::gfw_query(query = q_encounters,
+                             run_query = TRUE,
+                             con = con)$data
+```
+
+```{r}
+# enc %>% write_rds(here::here("data", "op_kk_25", "encounters.rds"))
+# enc <-   read_rds(here::here("data", "op_ic_25", "encounters.rds"))
+```
+
+Make a map
+Heatmap - not very useful here
+```{r, fig.height=5, fig.width = 5}
+# Set the date label
+date_label <- "October 20–31, 2022–2024"
+
+# Filter for Oct 20–31, 2022–2024
+enc_filtered <- enc %>%
+  mutate(date = as.Date(event_start)) %>%  # Create a date column from event_start
+  filter(
+    lubridate::year(date) %in% c(2022, 2023, 2024),
+    lubridate::month(date) == 10,
+    lubridate::day(date) >= 20,
+    lubridate::day(date) <= 31
+  )
+
+# Create a spatial encounters object
+encounters_sf <- enc_filtered %>% 
+  st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326) %>% 
+  fishwatchr::recenter_sf(center = best_center, proj = best_proj)
+
+# Create a blank encounters grid and transform to the same projection
+encounters_grid <- grid_sf %>% st_transform(best_proj)
+
+# Count the number of intersections per grid cell
+encounters_grid$encounters <- st_intersects(encounters_grid, encounters_sf) %>% lengths()
+
+# Set bounding box
+bounding_1 <- transform_box(
+  xlim = c(bbox[1,"x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# Plot gridded encounters
+p_enc <- encounters_grid %>% 
+  mutate(encounters = if_else(encounters == 0, as.integer(NA), encounters)) %>% 
+  ggplot() +
+  geom_sf(aes(fill = encounters), color = gfw_palette("map_country_dark")[2]) +
+  geom_gfw_eez(center = best_center) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1,2,3,4)), 
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = best_center) +
+  labs(title = "Encounters between fishing vessels and carrier vessels",
+       subtitle = date_label) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_fill_gradientn(
+    colours = gfw_palette("map_effort_dark")[2:4],
+    limits = c(0, 20),
+    oob = scales::squish,
+    na.value = NA,
+    name = "Encounters"
+  ) +
+  theme_gfw_map() +
+  theme(
+    plot.title    = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title    = element_blank(),
+    axis.text     = element_text(size = 8),
+    legend.text   = element_text(size = 10),
+    legend.title  = element_text(size = 12)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs  = bounding_1$out_crs
+  )
+
+# Show map
+p_enc
+
+
+# ggsave(plot = p_enc,
+#        filename = here::here('outputs', 'figures', 'op_kk_25', 'encounters_patrol.png'), 
+#        units = 'cm', 
+#        width = 15, 
+#        height = 15,
+#        bg = '#f7f7f7')
+```
+
+Point map
+October 20-31, 2022-2024
+```{r, fig.width=6, fig.height=5}
+# Define date label
+date_label <- "October 20–31, 2022–2024"
+
+# Filter encounters by date range
+encounters_filtered <- enc_2 %>%
+  filter(
+    lubridate::year(event_start) %in% c(2022, 2023, 2024),
+    lubridate::month(event_start) == 10,
+    lubridate::day(event_start) >= 20,
+    lubridate::day(event_start) <= 31
+  )
+
+# Create spatial encounters object
+encounters_sf <- encounters_filtered %>%
+  st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326) %>%
+  fishwatchr::recenter_sf(center = best_center, proj = best_proj)
+
+# Set bounding box
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# Create plot
+p_enc_oct <- ggplot() +
+  geom_sf(data = encounters_sf, color = gfw_palettes$chart[3], size = 1, alpha = 0.7) +
+  geom_gfw_eez(center = best_center) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = best_center) +
+  labs(
+    title = "Encounters between fishing vessels and carrier vessels",
+    subtitle = date_label
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+# Show plot
+p_enc_oct
+
+# ggsave(plot = last_plot(),
+#   filename = here::here ('outputs', 'figures', 'op_kk_25', 'encounters_patrol.png'))
+```
+Full comparison
+```{r, fig.height = 15}
+# Create a label column for facetting
+encounters_filtered <- enc %>%
+  filter(
+    lubridate::year(event_start) %in% c(2022, 2023, 2024, 2025),
+    lubridate::month(event_start) %in% c(8, 9, 10)
+  ) %>%
+  mutate(
+    month = lubridate::month(event_start, label = TRUE, abbr = FALSE),
+    year = lubridate::year(event_start),
+    month_year = paste0(month, " ", year)
+  )
+
+# Convert to sf object
+encounters_sf <- encounters_filtered %>%
+  st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326) %>%
+  fishwatchr::recenter_sf(center = best_center, proj = best_proj)
+
+# Set bounding box
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# Plot with facets by month-year
+p <- ggplot() +
+  geom_sf(data = encounters_sf, aes(color = month_year), size = 1, alpha = 0.7, show.legend = FALSE) +
+  geom_gfw_eez(center = best_center) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = best_center) +
+  facet_wrap(~month_year) +
+  labs(
+    title = "Encounters between fishing vessels and carrier vessels",
+    subtitle = "August–October, 2022–2025"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    strip.text = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]),
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]),
+    crs = bounding_1$out_crs
+  )
+
+# Show plot
+p
+```
+
+#### Patrol vs prepatrol
+```{r}
+# ==== Common Setup ====
+date_range_oct <- "October 20–31, 2022–2024"
+date_range_aug_sep <- "August 8 – September 8, 2025"
+
+# ==== Function to create a spatial encounter plot ====
+plot_encounters <- function(enc_data, date_label) {
+  encounters_sf <- enc_data %>%
+    st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326) %>%
+    fishwatchr::recenter_sf(center = best_center, proj = best_proj)
+
+  bounding_box <- transform_box(
+    xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+    ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+    output_crs = best_proj
+  )
+
+  ggplot() +
+    geom_sf(data = encounters_sf, color = gfw_palettes$chart[3], size = 1, alpha = 0.7) +
+    geom_gfw_eez(center = best_center) +
+    geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+    geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)),
+            fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+    geom_gfw_land(center = best_center) +
+    labs(
+      title = "Encounters between fishing vessels and carrier vessels",
+      subtitle = date_label
+    ) +
+    scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+    theme_gfw_map() +
+    theme(
+      legend.position = "none",
+      plot.title = element_text(size = 12),
+      plot.subtitle = element_text(size = 10),
+      axis.title = element_blank(),
+      axis.text = element_text(size = 8)
+    ) +
+    coord_sf(
+      xlim = c(bounding_box$box_out[["xmin"]], bounding_box$box_out[["xmax"]]),
+      ylim = c(bounding_box$box_out[["ymin"]], bounding_box$box_out[["ymax"]]),
+      crs = bounding_box$out_crs
+    )
+}
+
+# ==== Filtered data: October 20–31, 2022–2024 ====
+enc_oct <- enc %>%
+  filter(
+    lubridate::year(event_start) %in% c(2022, 2023, 2024),
+    lubridate::month(event_start) == 10,
+    lubridate::day(event_start) >= 20,
+    lubridate::day(event_start) <= 31
+  )
+
+# ==== Filtered data: August 8 – September 8, 2025 ====
+enc_aug_sep <- enc %>%
+  filter(
+    lubridate::year(event_start) == 2025,
+    event_start >= as.Date("2025-08-8"),
+    event_start <= as.Date("2025-09-8")
+  )
+
+# ==== Create plots ====
+p_enc_oct      <- plot_encounters(enc_oct, date_range_oct)
+p_enc_aug_sep  <- plot_encounters(enc_aug_sep, date_range_aug_sep)
+
+# ==== Show plots ====
+p_enc_oct
+p_enc_aug_sep
+```
+
+KML code 
+```{r}
+# Build encounter sf for each period (from your filtered data)
+encounters_oct_sf <- enc_oct %>%
+  st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326)
+
+encounters_augsep_sf <- enc_aug_sep %>%
+  st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326)
+
+# Ensure WGS84
+encounters_oct_wgs    <- st_transform(encounters_oct_sf, 4326)
+encounters_augsep_wgs <- st_transform(encounters_augsep_sf, 4326)
+
+# Helper to make placemarks
+make_point_placemarks <- function(sf_points, style_id, name_label = "Encounter") {
+  lapply(seq_len(nrow(sf_points)), function(i) {
+    xy <- sf::st_coordinates(sf_points[i, ])
+    sprintf('<Placemark>
+  <name>%s</name>
+  <styleUrl>#%s</styleUrl>
+  <Point><coordinates>%.6f,%.6f,0</coordinates></Point>
+</Placemark>', name_label, style_id, xy[1], xy[2])
+  })
+}
+
+# KML header with RED (Oct) and YELLOW (Aug–Sep)
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+  <name>Encounters — Two Time Windows</name>
+  <description>Carrier encounter points with high-contrast markers</description>
+
+  <Style id="encounterOctStyle">
+    <IconStyle>
+      <scale>2.2</scale>
+      <Icon><href>http://maps.google.com/mapfiles/kml/paddle/red-circle.png</href></Icon>
+    </IconStyle>
+  </Style>
+
+  <Style id="encounterAugSepStyle">
+    <IconStyle>
+      <scale>2.2</scale>
+      <Icon><href>http://maps.google.com/mapfiles/kml/paddle/ylw-circle.png</href></Icon>
+    </IconStyle>
+  </Style>
+'
+
+kml_footer <- '</Document></kml>'
+
+# Build placemarks per folder
+oct_placemarks     <- make_point_placemarks(encounters_oct_wgs,    "encounterOctStyle")
+augsep_placemarks  <- make_point_placemarks(encounters_augsep_wgs, "encounterAugSepStyle")
+
+folder_oct <- c(
+  '<Folder>',
+  '  <name>Encounters — October 20–31, 2022–2024</name>',
+  unlist(oct_placemarks),
+  '</Folder>'
+)
+
+folder_augsep <- c(
+  '<Folder>',
+  '  <name>Encounters — August 8 – September 8, 2025</name>',
+  unlist(augsep_placemarks),
+  '</Folder>'
+)
+
+# Write KML (no bounding box)
+kml_output_path <- "/Users/justinrizzari/Desktop/encounters.kml"
+writeLines(c(kml_header, folder_oct, folder_augsep, kml_footer), kml_output_path)
+
+cat("✅ Bright symbol KML (red = Oct; yellow = Aug–Sep) exported to:", kml_output_path, "\n")
+```
+
+Combined plot
+```{r, fig.width=10, fig.height=5}
+combined_enc_plot <- p_enc_oct + p_enc_aug_sep
+combined_enc_plot
+
+ggsave(plot = combined_enc_plot,
+       filename = here::here('outputs', 'figures', 'op_kk_25', 'encounters_map.png'),
+       units = 'in',
+       width = 10,
+       height = 5,
+       bg = 'white')
+```
+Summary table
+```{r}
+# ---- 1) Filter to the two windows you mapped ----
+enc_oct <- enc_2 %>%
+  filter(year(event_start) %in% c(2022, 2023, 2024),
+         month(event_start) == 10,
+         day(event_start) >= 20, day(event_start) <= 31)
+
+enc_aug_sep <- enc_2 %>%
+  filter(year(event_start) == 2025,
+         event_start >= as.Date("2025-08-08"),
+         event_start <= as.Date("2025-09-08"))
+
+# ---- Helper to classify HSP pockets using lon/lat (normalized to -180..180) ----
+tag_hsp <- function(df) {
+  df %>%
+    mutate(
+      lon = if_else(lon_mean > 180, lon_mean - 360, lon_mean),
+      lat = lat_mean,
+      hsp = case_when(
+        between(lon, 135.0, 152.0)   & between(lat, 0.8,   5.5)   ~ "High seas pocket 1",
+        between(lon, 156.5, 175.5)   & between(lat, -12.0,  4.0)  ~ "High seas pocket 2",
+        between(lon, -161.0, -154.6) & between(lat, -16.3, -11.0) ~ "High seas pocket 3",
+        between(lon, 171.2, 174.6)   & between(lat, -18.75,-12.1) ~ "High seas pocket 4",
+        TRUE ~ NA_character_
+      )
+    )
+}
+
+# ---- 2) Simple summary: EEZ vs High seas (NA EEZ means high seas) ----
+summarize_area <- function(df, period_label) {
+  df %>%
+    distinct(event_id, .keep_all = TRUE) %>%
+    mutate(area = if_else(is.na(eez) | is.na(eez_name), "High seas", "EEZ")) %>%
+    count(area, name = "n_events") %>%
+    mutate(period = period_label)
+}
+
+simple_oct     <- summarize_area(enc_oct,     "Oct 20–31, 2022–2024")
+simple_aug_sep <- summarize_area(enc_aug_sep, "Aug 8 – Sep 8, 2025")
+
+simple_summary <- bind_rows(simple_oct, simple_aug_sep) %>%
+  pivot_wider(names_from = period, values_from = n_events, values_fill = 0)
+
+simple_summary
+#> EEZ vs High seas counts by period
+
+# ---- 3) Detailed summary: per EEZ name + HSP pockets (others = high seas other) ----
+summarize_detail <- function(df, period_label) {
+  df %>%
+    tag_hsp() %>%
+    distinct(event_id, .keep_all = TRUE) %>%                 # one row per encounter
+    mutate(zone = case_when(
+      !is.na(eez_name) & !str_trim(eez_name) %in% c("") ~ paste0("EEZ: ", eez_name),
+      !is.na(hsp)                                       ~ hsp,
+      TRUE                                              ~ "High seas (other)"
+    )) %>%
+    count(zone, name = "n_events") %>%
+    mutate(period = period_label)
+}
+
+detail_oct     <- summarize_detail(enc_oct,     "Oct 20–31, 2022–2024")
+detail_aug_sep <- summarize_detail(enc_aug_sep, "Aug 8 – Sep 8, 2025")
+
+detail_summary <- bind_rows(detail_oct, detail_aug_sep) %>%
+  arrange(zone, period)
+
+detail_summary
+#> Encounter counts per EEZ and HSP pocket by period
+```
+```{r}
+library(dplyr)
+library(lubridate)
+library(stringr)
+library(kableExtra)
+
+# --- Label your two time windows ---
+add_period <- function(df) {
+  df %>%
+    mutate(
+      Period = case_when(
+        year(event_start) %in% c(2022, 2023, 2024) &
+          month(event_start) == 10 &
+          day(event_start) >= 20 & day(event_start) <= 31 ~ "Oct 20–31, 2022–2024",
+        event_start >= as.Date("2025-08-08") & event_start <= as.Date("2025-09-08") ~ "Aug 8 – Sep 8, 2025",
+        TRUE ~ NA_character_
+      )
+    ) %>%
+    filter(!is.na(Period))
+}
+
+# --- Tag High Seas Pockets (normalize longitudes to -180..180) ---
+tag_hsp <- function(df) {
+  df %>%
+    mutate(
+      lon = if_else(lon_mean > 180, lon_mean - 360, lon_mean),
+      lat = lat_mean,
+      HSP = case_when(
+        between(lon, 135.0, 152.0)   & between(lat, 0.8,   5.5)   ~ "High seas pocket 1",
+        between(lon, 156.5, 175.5)   & between(lat, -12.0,  4.0)  ~ "High seas pocket 2",
+        between(lon, -161.0, -154.6) & between(lat, -16.3, -11.0) ~ "High seas pocket 3",
+        between(lon, 171.2, 174.6)   & between(lat, -18.75, -12.1)~ "High seas pocket 4",
+        TRUE ~ NA_character_
+      )
+    )
+}
+
+# --- Build high-seas-only table, grouped by Period & Zone, capitalized vessel types ---
+hs_tbl <- enc %>%
+  distinct(event_id, .keep_all = TRUE) %>%
+  add_period() %>%
+  tag_hsp() %>%
+  filter(is.na(eez_name) | eez_name == "") %>%                            # High seas only
+  mutate(
+    Zone = if_else(!is.na(HSP), HSP, "High seas (other)"),
+    `Vessel 1 type` = str_to_title(vessel_1_type),                        # Fishing / Carrier
+    `Vessel 2 type` = str_to_title(vessel_2_type)
+  ) %>%
+  transmute(
+    Period,
+    Zone = factor(Zone, levels = c("High seas pocket 1","High seas pocket 2",
+                                   "High seas pocket 3","High seas pocket 4",
+                                   "High seas (other)")),
+    # Vessel 1
+    `Vessel name`      = coalesce(vessel_1_shipname, "—"),
+    `MMSI`             = coalesce(vessel_1_mmsi, "—"),
+    `Callsign`         = coalesce(vessel_1_callsign, "—"),
+    `Vessel type`      = `Vessel 1 type`,
+    `Flag`             = coalesce(vessel_1_gfw_best_flag, "—"),
+    # Vessel 2  (use slightly different internal names, but render same headers)
+    `Vessel name `     = coalesce(vessel_2_shipname, "—"),
+    `MMSI `            = coalesce(vessel_2_mmsi, "—"),
+    `Callsign `        = coalesce(vessel_2_callsign, "—"),
+    `Vessel type `     = `Vessel 2 type`,
+    `Flag `            = coalesce(vessel_2_gfw_best_flag, "—")
+  ) %>%
+  arrange(Period, Zone)
+
+# --- Pretty kableExtra table ---
+kbl(
+  hs_tbl,
+  booktabs  = TRUE,
+  caption   = "High-seas encounters (grouped by period & zone) — vessel details",
+  col.names = c(
+    "Period","Zone",
+    # Vessel 1
+    "Vessel name","MMSI","Callsign","Vessel type","Flag",
+    # Vessel 2
+    "Vessel name","MMSI","Callsign","Vessel type","Flag"
+  )
+) |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped","condensed")) |>
+  add_header_above(c(" " = 2, "Vessel 1" = 5, "Vessel 2" = 5)) |>
+  collapse_rows(columns = 1:2, valign = "top")
+
+```
+
+```{r}
+# install.packages(c("dplyr","lubridate","stringr","officer","flextable"))
+library(dplyr)
+library(lubridate)
+library(stringr)
+library(officer)
+library(flextable)
+
+# --- 1) Label your two time windows ---
+add_period <- function(df) {
+  df %>%
+    mutate(
+      Period = case_when(
+        year(event_start) %in% c(2022, 2023, 2024) &
+          month(event_start) == 10 &
+          day(event_start) >= 20 & day(event_start) <= 31 ~ "Oct 20–31, 2022–2024",
+        event_start >= as.Date("2025-08-08") & event_start <= as.Date("2025-09-08") ~ "Aug 8 – Sep 8, 2025",
+        TRUE ~ NA_character_
+      )
+    ) %>% 
+    filter(!is.na(Period))
+}
+
+# --- 2) Tag High Seas Pockets (normalize longitudes to -180..180) ---
+tag_hsp <- function(df) {
+  df %>%
+    mutate(
+      lon = if_else(lon_mean > 180, lon_mean - 360, lon_mean),
+      lat = lat_mean,
+      HSP = case_when(
+        between(lon, 135.0, 152.0)   & between(lat, 0.8,   5.5)   ~ "High seas pocket 1",
+        between(lon, 156.5, 175.5)   & between(lat, -12.0,  4.0)  ~ "High seas pocket 2",
+        between(lon, -161.0, -154.6) & between(lat, -16.3, -11.0) ~ "High seas pocket 3",
+        between(lon, 171.2, 174.6)   & between(lat, -18.75, -12.1)~ "High seas pocket 4",
+        TRUE ~ NA_character_
+      )
+    )
+}
+
+# --- 3) Build a compact table: 4 columns (Period, Zone, Vessel 1, Vessel 2) ---
+# Capitalize vessel types and collapse each vessel's fields into a multiline cell
+fmt <- function(lbl, x) paste0(lbl, " ", ifelse(is.na(x) | x == "", "—", x))
+appendix_df <- enc %>%
+  distinct(event_id, .keep_all = TRUE) %>%
+  add_period() %>%
+  tag_hsp() %>%
+  filter(is.na(eez_name) | eez_name == "") %>%                       # High seas only
+  mutate(
+    Zone = if_else(!is.na(HSP), HSP, "High seas (other)"),
+    v1_type = str_to_title(vessel_1_type),
+    v2_type = str_to_title(vessel_2_type),
+    `Vessel 1` = paste(
+      fmt("Vessel name:", vessel_1_shipname),
+      fmt("MMSI:",       vessel_1_mmsi),
+      fmt("Callsign:",   vessel_1_callsign),
+      fmt("Vessel type:",v1_type),
+      fmt("Flag:",       vessel_1_gfw_best_flag),
+      sep = "\n"
+    ),
+    `Vessel 2` = paste(
+      fmt("Vessel name:", vessel_2_shipname),
+      fmt("MMSI:",       vessel_2_mmsi),
+      fmt("Callsign:",   vessel_2_callsign),
+      fmt("Vessel type:",v2_type),
+      fmt("Flag:",       vessel_2_gfw_best_flag),
+      sep = "\n"
+    )
+  ) %>%
+  transmute(
+    Period,
+    Zone = factor(Zone, levels = c("High seas pocket 1","High seas pocket 2",
+                                   "High seas pocket 3","High seas pocket 4",
+                                   "High seas (other)")),
+    `Vessel 1`, `Vessel 2`
+  ) %>%
+  arrange(Period, Zone)
+
+# --- 4) Make a flextable sized to fit one portrait page ---
+ft <- regulartable(appendix_df)
+ft <- set_header_labels(Period = "Period", Zone = "Zone")
+ft <- merge_v(ft, j = c("Period","Zone"))          # group look
+ft <- valign(ft, j = c("Period","Zone"), valign = "top")
+ft <- theme_box(ft)
+ft <- bold(ft, part = "header", bold = TRUE)
+ft <- align(ft, align = "left", part = "all")
+ft <- fontsize(ft, part = "all", size = 8)          # smaller text
+ft <- line_spacing(ft, space = 0.95)                # tighter lines
+ft <- set_table_properties(ft, layout = "fixed")    # respect widths
+ft <- width(ft, j = "Period",   width = 1.20)       # inches
+ft <- width(ft, j = "Zone",     width = 1.70)
+ft <- width(ft, j = "Vessel 1", width = 2.15)
+ft <- width(ft, j = "Vessel 2", width = 2.15)
+ft <- autofit(ft)                                   # adjust row heights
+
+# Optional: subtle zebra striping for readability
+ft <- bg(ft, i = seq(1, nrow(appendix_df), by = 2), bg = "#F7F7F7", part = "body")
+
+# --- 5) Export to a Word .docx with narrow margins (portrait) ---
+doc <- read_docx()
+# Set narrow margins to give the table more room
+sect <- prop_section(
+  page_size   = page_size(orient = "portrait"),
+  page_margins = page_mar(top = 0.5, bottom = 0.5, left = 0.5, right = 0.5)
+)
+doc <- body_set_default_section(doc, sect)
+
+doc <- body_add_par(doc, "Appendix: High-seas Encounters — Vessel Details", style = "heading 1")
+doc <- body_add_flextable(doc, ft)
+
+out_path <- "/Users/justinrizzari/Desktop/appendix_high_seas_encounters_compact.docx"
+print(doc, target = out_path)
+
+cat("✅ Word appendix saved to:", out_path, "\n")
+
+```
+
+
+
+#### Summary of encounter numbers in EEZs and HSPs
+```{r}
+# === Define time periods ===
+enc_periods <- list(
+  `October 20–31, 2022–2024` = enc %>%
+    filter(
+      lubridate::year(event_start) %in% c(2022, 2023, 2024),
+      lubridate::month(event_start) == 10,
+      lubridate::day(event_start) >= 20,
+      lubridate::day(event_start) <= 31
+    ),
+  
+  `August 8 – September 8, 2025` = enc %>%
+    filter(
+      event_start >= as.Date("2025-08-8"),
+      event_start <= as.Date("2025-09-8")
+    )
+)
+
+# === EEZ/HSP assignment function with all 4 pockets ===
+add_eez_classification <- function(df) {
+  df %>%
+    mutate(eez_name = case_when(
+      is.na(eez_name) & between(lon_mean, 135, 152)    & between(lat_mean, 0.8, 5.5)     ~ "High seas pocket 1",
+      is.na(eez_name) & between(lon_mean, 156.5, 175.5) & between(lat_mean, -12.0, 4.0)   ~ "High seas pocket 2",
+      is.na(eez_name) & between(lon_mean, -161.0, -154.6) & between(lat_mean, -16.3, -11.0) ~ "High seas pocket 3",
+      is.na(eez_name) & between(lon_mean, 171.2, 174.6) & between(lat_mean, -18.75, -12.1) ~ "High seas pocket 4",
+      TRUE ~ eez_name
+    ))
+}
+
+# === Generate summary with totals ===
+enc_summary_list <- lapply(names(enc_periods), function(label) {
+  enc_data <- enc_periods[[label]] %>% add_eez_classification()
+
+  # Summary by EEZ
+  by_eez <- enc_data %>%
+    group_by(eez_name) %>%
+    summarise(n_encounters = n_distinct(event_id), .groups = "drop") %>%
+    mutate(period = label)
+
+  # Add total row
+  total_row <- tibble(
+    eez_name = "Total",
+    n_encounters = n_distinct(enc_data$event_id),
+    period = label
+  )
+
+  bind_rows(by_eez, total_row)
+})
+
+# === Combine summaries ===
+enc_summary_all <- bind_rows(enc_summary_list) %>%
+  select(period, eez_name, n_encounters) %>%
+  arrange(period, desc(n_encounters))
+
+# === Display as table ===
+enc_summary_all %>%
+  kable(caption = "Encounters per EEZ/HSP by Time Period (with Totals)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE, font_size = 10)
+```
+
+
+
+## Loitering
+
+Query loitering activity
+
+```{r}
+q_loitering <- readr::read_file(here::here("queries", "op_kk_25", "q_loitering.sql"))
+```
+
+```{r}
+loit <- fishwatchr::gfw_query(query = q_loitering,
+                              run_query = TRUE,
+                              con = con)$data
+```
+
+```{r}
+# loit %>% write_rds(here::here("data", "op_kk_25", "loitering.rds"))
+# loit <-   read_rds(here::here("data", "op_kk_25", "loitering.rds"))
+```
+
+#### Patrol vs prepatrol
+Loitering by carrier and bunker vessels for patrol period
+
+```{r, fig.height=8, fig.width=10}
+# ==== Define date labels ====
+loit_aug_sep_label <- "Aug 8 – Sep 8, 2025"
+loit_oct_label     <- "Oct 20 – 31, 2022–2024"
+
+# ==== Filter and tag August 8 – September 8, 2025 data ====
+loit_aug_sep <- loit %>%
+  filter(
+    prod_shiptype %in% c("carrier", "bunker"),
+    event_start >= as.Date("2025-08-8"),
+    event_start <= as.Date("2025-09-8")
+  ) %>%
+  mutate(date_range = loit_aug_sep_label)
+
+# ==== Filter and tag October 20 – 31, 2022–2024 data ====
+loit_oct <- loit %>%
+  filter(
+    prod_shiptype %in% c("carrier", "bunker"),
+    lubridate::year(event_start) %in% c(2022, 2023, 2024),
+    lubridate::month(event_start) == 10,
+    lubridate::day(event_start) >= 20,
+    lubridate::day(event_start) <= 31
+  ) %>%
+  mutate(date_range = loit_oct_label)
+
+# ==== Combine and prepare data ====
+loit_combined <- bind_rows(loit_oct, loit_aug_sep) %>%
+  mutate(
+    prod_shiptype = recode(prod_shiptype,
+                           "bunker" = "Bunkers",
+                           "carrier" = "Carriers"),
+    date_range = factor(date_range, levels = c(loit_oct_label, loit_aug_sep_label))
+  ) %>%
+  st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326) %>%
+  fishwatchr::recenter_sf(center = best_center, proj = best_proj)
+
+# ==== Create bounding box for plotting ====
+bounding_1 <- transform_box(
+  xlim = c(bbox[1, "x_min"], bbox[1, "x_max"]),
+  ylim = c(bbox[1, "y_min"], bbox[1, "y_max"]),
+  output_crs = best_proj
+)
+
+# ==== Create faceted plot ====
+p <- ggplot(loit_combined) +
+  geom_gfw_eez(center = best_center) +
+  geom_sf(data = eez_ffa, fill = NA, color = gfw_palette("orange")[1], alpha = 0.6) +
+  geom_sf(data = hsp_sf %>% filter(gfw_id %in% c(1, 2, 3, 4)), 
+          fill = NA, color = gfw_palette("map_presence_dark")[3], alpha = 0.6) +
+  geom_gfw_land(center = best_center) +
+  geom_sf(aes(color = prod_shiptype), shape = 16, size = 1, show.legend = FALSE) +
+  scale_color_manual(values = c(
+    "Carriers" = gfw_palettes$chart[3],
+    "Bunkers"  = gfw_palettes$chart[8]
+  )) +
+  facet_grid(rows = vars(date_range), cols = vars(prod_shiptype)) +
+  labs(
+    title = "Loitering by vessel type"
+  ) +
+  scale_x_continuous(breaks = c(140, 160, 180, -160, -140), expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme_gfw_map() +
+  theme(
+    plot.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 10),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    strip.text = element_text(size = 10)
+  ) +
+  coord_sf(
+    xlim = c(bounding_1$box_out[["xmin"]], bounding_1$box_out[["xmax"]]), 
+    ylim = c(bounding_1$box_out[["ymin"]], bounding_1$box_out[["ymax"]]), 
+    crs = bounding_1$out_crs
+  )
+
+# ==== Show plot ====
+p
+
+# ggsave(plot = last_plot(),
+#        filename = here::here('outputs', 'figures', 'op_kk_25', 'loitering_bunk_car_map.png'),
+#        units = 'in',
+#        width = 10,
+#        height = 8,
+#        bg = 'white')
+```
+KML file
+```{r}
+# Assumes you already created:
+# loit_oct (2022–2024 Oct 20–31) and loit_aug_sep (2025 Aug 8 – Sep 8)
+# with columns lon_mean, lat_mean, prod_shiptype ("carrier"/"bunker")
+
+# --- Build four groups ---
+oct_carriers <- loit_oct   %>% dplyr::filter(prod_shiptype == "carrier") %>% st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326)
+oct_bunkers  <- loit_oct   %>% dplyr::filter(prod_shiptype == "bunker")  %>% st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326)
+as_carriers  <- loit_aug_sep %>% dplyr::filter(prod_shiptype == "carrier") %>% st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326)
+as_bunkers   <- loit_aug_sep %>% dplyr::filter(prod_shiptype == "bunker")  %>% st_as_sf(coords = c("lon_mean", "lat_mean"), crs = 4326)
+
+# WGS84 (already), but keep for safety
+oct_carriers <- st_transform(oct_carriers, 4326)
+oct_bunkers  <- st_transform(oct_bunkers,  4326)
+as_carriers  <- st_transform(as_carriers,  4326)
+as_bunkers   <- st_transform(as_bunkers,   4326)
+
+# Helper to make placemarks
+make_point_placemarks <- function(sf_points, style_id, name_label) {
+  lapply(seq_len(nrow(sf_points)), function(i) {
+    xy <- sf::st_coordinates(sf_points[i, ])
+    sprintf('<Placemark>
+  <name>%s</name>
+  <styleUrl>#%s</styleUrl>
+  <Point><coordinates>%.6f,%.6f,0</coordinates></Point>
+</Placemark>', name_label, style_id, xy[1], xy[2])
+  })
+}
+
+# KML header with 4 contrasting colors (NO blue)
+# Mapping:
+# - Oct Carriers  -> RED
+# - Oct Bunkers   -> ORANGE
+# - Aug–Sep Carriers -> PURPLE
+# - Aug–Sep Bunkers  -> YELLOW
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+  <name>Loitering — Two Periods × Two Vessel Types</name>
+  <description>Carrier/Bunker loitering points with high-contrast markers</description>
+
+  <Style id="octCarriersStyle">
+    <IconStyle>
+      <scale>2.2</scale>
+      <Icon><href>http://maps.google.com/mapfiles/kml/paddle/red-circle.png</href></Icon>
+    </IconStyle>
+  </Style>
+
+  <Style id="octBunkersStyle">
+    <IconStyle>
+      <scale>2.2</scale>
+      <Icon><href>http://maps.google.com/mapfiles/kml/paddle/orange-circle.png</href></Icon>
+    </IconStyle>
+  </Style>
+
+  <Style id="asCarriersStyle">
+    <IconStyle>
+      <scale>2.2</scale>
+      <Icon><href>http://maps.google.com/mapfiles/kml/paddle/purple-circle.png</href></Icon>
+    </IconStyle>
+  </Style>
+
+  <Style id="asBunkersStyle">
+    <IconStyle>
+      <scale>2.2</scale>
+      <Icon><href>http://maps.google.com/mapfiles/kml/paddle/ylw-circle.png</href></Icon>
+    </IconStyle>
+  </Style>
+'
+
+kml_footer <- '</Document></kml>'
+
+# Build placemarks
+oct_carriers_pm <- make_point_placemarks(oct_carriers, "octCarriersStyle", "Loitering — Carrier")
+oct_bunkers_pm  <- make_point_placemarks(oct_bunkers,  "octBunkersStyle",  "Loitering — Bunker")
+as_carriers_pm  <- make_point_placemarks(as_carriers,  "asCarriersStyle",  "Loitering — Carrier")
+as_bunkers_pm   <- make_point_placemarks(as_bunkers,   "asBunkersStyle",   "Loitering — Bunker")
+
+# Folders: by period, with subfolders by vessel type
+folder_oct <- c(
+  '<Folder>',
+  '  <name>Oct 20–31, 2022–2024</name>',
+  '  <Folder><name>Carriers</name>',  unlist(oct_carriers_pm), '</Folder>',
+  '  <Folder><name>Bunkers</name>',   unlist(oct_bunkers_pm),  '</Folder>',
+  '</Folder>'
+)
+
+folder_as <- c(
+  '<Folder>',
+  '  <name>Aug 8 – Sep 8, 2025</name>',
+  '  <Folder><name>Carriers</name>',  unlist(as_carriers_pm), '</Folder>',
+  '  <Folder><name>Bunkers</name>',   unlist(as_bunkers_pm),  '</Folder>',
+  '</Folder>'
+)
+
+# Write KML (no bbox)
+kml_output_path <- "/Users/justinrizzari/Desktop/loitering.kml"
+writeLines(c(kml_header, folder_oct, folder_as, kml_footer), kml_output_path)
+
+cat("✅ KML (orange/yellow/purple/red) exported to:", kml_output_path, "\n")
+```
+
+#### Summary of loitering numbers in EEZs and HSPs
+```{r}
+# === Define periods of interest ===
+loit_periods <- list(
+  `Aug 8 – Sep 8, 2025` = loit %>%
+    filter(
+      as.Date(event_start) >= as.Date("2025-08-8") &
+      as.Date(event_start) <= as.Date("2025-09-8") &
+      prod_shiptype %in% c("carrier", "bunker")
+    ),
+
+  `Oct 20 – 31, 2022–2024` = loit %>%
+    filter(
+      lubridate::year(event_start) %in% c(2022, 2023, 2024),
+      lubridate::month(event_start) == 10,
+      lubridate::day(event_start) >= 20,
+      lubridate::day(event_start) <= 31,
+      prod_shiptype %in% c("carrier", "bunker")
+    )
+)
+
+# === EEZ/HSP assignment (all 4 high seas pockets) ===
+add_eez_classification <- function(df) {
+  df %>%
+    mutate(eez_name = case_when(
+      is.na(eez_name) & between(lon_mean, 135, 152)      & between(lat_mean, 0.8, 5.5)      ~ "High seas pocket 1",
+      is.na(eez_name) & between(lon_mean, 156.5, 175.5)  & between(lat_mean, -12.0, 4.0)    ~ "High seas pocket 2",
+      is.na(eez_name) & between(lon_mean, -161.0, -154.6) & between(lat_mean, -16.3, -11.0) ~ "High seas pocket 3",
+      is.na(eez_name) & between(lon_mean, 171.2, 174.6)  & between(lat_mean, -18.75, -12.1) ~ "High seas pocket 4",
+      TRUE ~ eez_name
+    ))
+}
+
+# === Generate summary by vessel type and EEZ, with totals ===
+loit_summary_list <- lapply(names(loit_periods), function(label) {
+  loit_data <- loit_periods[[label]] %>%
+    add_eez_classification()
+
+  # EEZ x vessel type
+  by_eez_type <- loit_data %>%
+    group_by(eez_name, prod_shiptype) %>%
+    summarise(n = n_distinct(event_id), .groups = "drop") %>%
+    pivot_wider(names_from = prod_shiptype, values_from = n, values_fill = 0) %>%
+    mutate(period = label)
+
+  # Total row
+  total_vals <- loit_data %>%
+    group_by(prod_shiptype) %>%
+    summarise(n = n_distinct(event_id), .groups = "drop") %>%
+    pivot_wider(names_from = prod_shiptype, values_from = n, values_fill = 0) %>%
+    mutate(eez_name = "Total", period = label)
+
+  bind_rows(by_eez_type, total_vals)
+})
+
+# === Combine and format ===
+loit_summary_all <- bind_rows(loit_summary_list) %>%
+  select(period, eez_name, carrier, bunker) %>%
+  arrange(period, desc(carrier + bunker)) %>%
+  rename(Carrier = carrier, Bunker = bunker)
+
+# === Display summary table ===
+loit_summary_all %>%
+  kable(caption = "Loitering Events per EEZ and Vessel Type (with Totals)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE, font_size = 10)
+```
+
+# KML code
+Make sure to alter for your plot of interest
+
+## Heatmap
+```{r produce a kml file of the heatmap}
+library(sf)
+
+# Filter valid grid cells and transform to WGS84
+f_days_sf <- f_days_grid %>%
+  filter(!is.na(fishing_days)) %>%
+  st_transform(4326)
+
+# Set yellow → dark red palette
+palette <- colorRampPalette(c("yellow", "orange", "red", "darkred"))
+num_colors <- 100
+color_values <- palette(num_colors)
+
+# Apply limits 0-200 (squish)
+f_days_sf$fishing_days_capped <- pmin(200, pmax(0, f_days_sf$fishing_days))
+
+# Map to color bins
+f_days_sf$color_bin <- cut(f_days_sf$fishing_days_capped,
+                           breaks = seq(0, 200, length.out = num_colors + 1),
+                           labels = FALSE,
+                           include.lowest = TRUE)
+
+# Map to color palette
+f_days_sf$kml_color <- color_values[f_days_sf$color_bin]
+
+# Convert Hex to KML AABBGGRR format (semi-transparent)
+hex_to_kml <- function(hex_color, alpha = "88") {
+  hex_color <- substr(hex_color, 2, 7)
+  paste0(alpha, substr(hex_color, 5, 6), substr(hex_color, 3, 4), substr(hex_color, 1, 2))
+}
+f_days_sf$kml_color <- sapply(f_days_sf$kml_color, hex_to_kml)
+
+# Output file path
+kml_file <- "/Users/justinrizzari/Desktop/fishing_days_grid_aug4_15_2022_2024_yellow_red.kml"
+
+# KML headers/footers
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+<name>Fishing Days August 4-15, 2022–2024</name>
+<description>Fishing effort heatmap (yellow to dark red)</description>'
+
+kml_footer <- '</Document></kml>'
+
+# Generate KML placemarks
+kml_placemarks <- lapply(1:nrow(f_days_sf), function(i) {
+  coords <- st_coordinates(st_geometry(f_days_sf)[i])[, 1:2]
+  
+  # Close polygon if needed
+  if (!all(coords[1, ] == coords[nrow(coords), ])) {
+    coords <- rbind(coords, coords[1, ])
+  }
+  
+  poly_coords <- paste(sprintf("%.6f,%.6f,0", coords[, 1], coords[, 2]), collapse = " ")
+  
+  sprintf('<Placemark>
+    <name>%.1f Fishing Days</name>
+    <Style>
+      <PolyStyle><color>%s</color><outline>0</outline></PolyStyle>
+    </Style>
+    <Polygon>
+      <outerBoundaryIs>
+        <LinearRing><coordinates>%s</coordinates></LinearRing>
+      </outerBoundaryIs>
+    </Polygon>
+  </Placemark>',
+    f_days_sf$fishing_days[i], f_days_sf$kml_color[i], poly_coords)
+})
+
+# Write KML file (NO bounding box)
+writeLines(c(kml_header, unlist(kml_placemarks), kml_footer), kml_file)
+
+cat("✅ KML file saved to", kml_file, "\n")
+```
+
+## Point map
+```{r}
+# Transform points to WGS84
+encounters_wgs <- st_transform(encounters_sf, crs = 4326)
+loitering_wgs  <- st_transform(loitering_sf, crs = 4326)
+
+# KML placemarks for Encounters
+encounter_placemarks <- lapply(1:nrow(encounters_wgs), function(i) {
+  coords <- st_coordinates(encounters_wgs[i, ])
+  sprintf('<Placemark>
+    <name>Encounter</name>
+    <styleUrl>#encounterStyle</styleUrl>
+    <Point><coordinates>%.6f,%.6f,0</coordinates></Point>
+  </Placemark>', coords[1], coords[2])
+})
+
+# KML placemarks for Loitering
+loitering_placemarks <- lapply(1:nrow(loitering_wgs), function(i) {
+  coords <- st_coordinates(loitering_wgs[i, ])
+  sprintf('<Placemark>
+    <name>Loitering</name>
+    <styleUrl>#loiteringStyle</styleUrl>
+    <Point><coordinates>%.6f,%.6f,0</coordinates></Point>
+  </Placemark>', coords[1], coords[2])
+})
+
+# KML header with styles
+kml_header <- '<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+  <name>Encounters and Loitering (Bright Icons)</name>
+  <description>Carrier vessel activity with high-contrast markers</description>
+
+  <Style id="encounterStyle">
+    <IconStyle>
+      <scale>2.2</scale>
+      <Icon><href>http://maps.google.com/mapfiles/kml/paddle/red-circle.png</href></Icon>
+    </IconStyle>
+  </Style>
+
+  <Style id="loiteringStyle">
+    <IconStyle>
+      <scale>2.2</scale>
+      <Icon><href>http://maps.google.com/mapfiles/kml/paddle/ylw-circle.png</href></Icon>
+    </IconStyle>
+  </Style>'
+
+# KML footer
+kml_footer <- '</Document></kml>'
+
+# Output path
+kml_output_path <- "/Users/justinrizzari/Desktop/encounters_loitering_historical.kml"
+
+# Write KML (no bounding box)
+writeLines(c(kml_header,
+             unlist(encounter_placemarks),
+             unlist(loitering_placemarks),
+             kml_footer),
+           kml_output_path)
+
+cat("✅ Bright symbol KML (no bounding box) exported to:", kml_output_path, "\n")
+```
